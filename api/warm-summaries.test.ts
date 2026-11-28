@@ -2897,4 +2897,18 @@ describe('warm-summaries — hypothesis-testing instrumentation', () => {
     const back = await store.get(2);
     expect(back).toEqual(legacy);
   });
+
+  it('rejects Gemini CAPTCHA refusal text without caching', async () => {
+    const { isCaptchaRefusal } = await import('./warm-summaries');
+    expect(
+      isCaptchaRefusal(
+        'I cannot summarize the article because the provided content is a CAPTCHA page.',
+      ),
+    ).toBe(true);
+    expect(
+      isCaptchaRefusal(
+        'This article explains how CAPTCHA challenges evolved over time.',
+      ),
+    ).toBe(false);
+  });
 });

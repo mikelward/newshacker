@@ -114,16 +114,16 @@ export function useHotFeedItems(
   const topIds = topQuery.data;
   const newIds = newQuery.data;
 
-  // Both source id lists have to be in hand before we can compute
-  // the union. Until then the `enabled` gate below keeps the
-  // infinite query parked. Empty arrays still count as "loaded" —
-  // an HN outage that returns `[]` shouldn't keep the spinner
-  // spinning forever; StoryListImpl renders the empty state.
-  const idsLoaded = !!topIds && !!newIds;
+  // Wait until neither source query is still pending, then proceed as long as
+  // at least one source feed succeeded. That lets `/hot` degrade to whichever
+  // source survived when the other errors (SPEC.md), while still parking the
+  // infinite query while both are loading or when both fail.
+  const idsReady =
+    !topQuery.isPending && !newQuery.isPending && (!!topIds || !!newIds);
 
   const pages = useInfiniteQuery<HotPageEntry[]>({
     queryKey: ['feedItems', 'hot'],
-    enabled: idsLoaded,
+    enabled: idsReady,
     initialPageParam: 0 as number,
     queryFn: async ({ pageParam, signal }) => {
       const p = pageParam as number;
@@ -317,7 +317,7 @@ export function useHotFeedItems(
     isPending:
       topQuery.isPending ||
       newQuery.isPending ||
-      (pages.isPending && items.length === 0 && idsLoaded),
+      (pages.isPending && items.length === 0 && idsReady),
     // `topQuery.isError && newQuery.isError` would be the strict
     // "both source feeds dead" guard; the spec asks us to degrade
     // to whichever source survived rather than blanking, so a

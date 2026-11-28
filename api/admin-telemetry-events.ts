@@ -177,19 +177,25 @@ interface RawEvent {
 }
 
 function tryParseEvent(raw: unknown): RawEvent | null {
-  if (typeof raw !== 'string') return null;
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
     const p = parsed as Record<string, unknown>;
     if (p.action !== 'pin' && p.action !== 'hide') return null;
-    if (typeof p.id !== 'number') return null;
-    if (typeof p.score !== 'number') return null;
-    if (typeof p.time !== 'number') return null;
+    if (typeof p.id !== 'number' || !Number.isFinite(p.id)) return null;
+    if (typeof p.score !== 'number' || !Number.isFinite(p.score)) return null;
+    if (typeof p.time !== 'number' || !Number.isFinite(p.time)) return null;
     if (typeof p.isHot !== 'boolean') return null;
     if (typeof p.sourceFeed !== 'string') return null;
-    if (typeof p.eventTime !== 'number') return null;
-    if (p.descendants !== undefined && typeof p.descendants !== 'number') {
+    if (typeof p.eventTime !== 'number' || !Number.isFinite(p.eventTime)) {
+      return null;
+    }
+    if (
+      p.descendants !== undefined &&
+      (typeof p.descendants !== 'number' || !Number.isFinite(p.descendants))
+    ) {
       return null;
     }
     if (p.type !== undefined && typeof p.type !== 'string') return null;

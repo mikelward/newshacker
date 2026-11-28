@@ -427,4 +427,87 @@ describe('worker — drains the queue via /api/hn-favorite', () => {
 
     expect(listQueue('alice')).toEqual([]);
   });
+
+  it('sends a follow-up reversal when toggled opposite while a POST is in flight', async () => {
+    let resolveFirst!: (res: Response) => void;
+    const sent: Array<{ id: number; action: string }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/hn-favorites-list') {
+        return new Response(JSON.stringify({ ids: [], truncated: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        id: number;
+        action: string;
+      };
+      sent.push(body);
+      if (sent.length === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+
+    await startHnFavoritesSync('alice', { fetchImpl });
+    enqueueHnFavoriteAction('alice', 'favorite', 42);
+    await flushMicrotasks();
+
+    // First POST is in flight; user immediately unfavorites.
+    expect(sent).toEqual([{ id: 42, action: 'favorite' }]);
+    enqueueHnFavoriteAction('alice', 'unfavorite', 42);
+
+    // Resolve the first POST — worker must follow up with unfavorite.
+    resolveFirst(new Response(null, { status: 204 }));
+    await flushMicrotasks();
+
+    expect(sent).toEqual([
+      { id: 42, action: 'favorite' },
+      { id: 42, action: 'unfavorite' },
+    ]);
+    expect(listQueue('alice')).toEqual([]);
+  });
+
+  it('retains the in-flight action for retry after a fav -> unfav -> fav triple toggle', async () => {
+    let resolveFirst!: (res: Response) => void;
+    const sent: Array<{ id: number; action: string }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/hn-favorites-list') {
+        return new Response(JSON.stringify({ ids: [], truncated: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        id: number;
+        action: string;
+      };
+      sent.push(body);
+      return new Promise<Response>((resolve) => {
+        resolveFirst = resolve;
+      });
+    }) as typeof fetch;
+
+    await startHnFavoritesSync('alice', { fetchImpl });
+    enqueueHnFavoriteAction('alice', 'favorite', 42);
+    await flushMicrotasks();
+
+    // First favorite POST is in flight; toggle unfavorite then back to favorite.
+    enqueueHnFavoriteAction('alice', 'unfavorite', 42);
+    enqueueHnFavoriteAction('alice', 'favorite', 42);
+
+    // Original POST fails transiently: favorite must remain queued for retry.
+    resolveFirst(new Response('', { status: 502 }));
+    await flushMicrotasks();
+
+    expect(sent).toEqual([{ id: 42, action: 'favorite' }]);
+    const remaining = listQueue('alice');
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].action).toBe('favorite');
+    expect(remaining[0].attempts).toBe(1);
+  });
 });

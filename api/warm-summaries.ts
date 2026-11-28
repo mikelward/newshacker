@@ -818,6 +818,17 @@ type FetchOutcome =
   | { ok: false; failure: FetchFailure };
 
 // === Paywall detection (inlined — mirrored in api/summary.ts) ===
+// === CAPTCHA refusal detection (inlined — mirrored in api/summary.ts) ===
+// Rejects Gemini's refusal when Jina fetched a bot-challenge page instead of
+// the article, so the refusal is never cached in Redis for 30 days.
+export function isCaptchaRefusal(summary: string): boolean {
+  const normalized = summary.toLowerCase();
+  if (!/\bcaptcha\b/.test(normalized)) return false;
+  return /^(?:i cannot|i can'?t|i am unable|i'?m unable|unable to|cannot)\b/.test(
+    normalized,
+  );
+}
+
 // See api/summary.ts § `detectPaywall` for the contract and the
 // rationale for the heuristic thresholds. Duplicated per AGENTS.md
 // § "Vercel api/ gotchas"; api/warm-summaries.test.ts § "detectPaywall
@@ -1780,7 +1791,7 @@ async function processArticleTrack(
     ...(geminiOutputTokens !== undefined ? { geminiOutputTokens } : {}),
     ...(geminiTotalTokens !== undefined ? { geminiTotalTokens } : {}),
   };
-  if (!summary)
+  if (!summary || isCaptchaRefusal(summary))
     return log({ outcome: 'error', tokens: jinaTokens, ...geminiFields });
 
   const summaryChanged = !!existing && existing.summary !== summary;
