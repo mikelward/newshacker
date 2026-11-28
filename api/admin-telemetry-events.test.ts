@@ -206,4 +206,37 @@ describe('handleTelemetryEvents', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('accepts pre-parsed objects from Upstash automaticDeserialization', async () => {
+    vi.stubEnv('KV_REST_API_URL', 'https://example.com');
+    vi.stubEnv('KV_REST_API_TOKEN', 'tok');
+    try {
+      const preParsedEvent = {
+        action: 'pin',
+        id: 42,
+        score: 120,
+        time: 1700000000,
+        isHot: true,
+        sourceFeed: 'top',
+        eventTime: 1700001000000,
+      };
+      const redis = {
+        async lrange(key: string) {
+          if (key === 'telemetry:user:mikelward') return [preParsedEvent];
+          return [];
+        },
+      };
+      const res = await handleTelemetryEvents(request('GET'), {
+        verifyHn: verifyOk,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        redis: redis as any,
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { user: Array<{ id: number }> };
+      expect(body.user).toHaveLength(1);
+      expect(body.user[0].id).toBe(42);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

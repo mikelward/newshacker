@@ -375,7 +375,8 @@ function createDefaultResolver(): TokenResolver | null {
   return async (rawToken) => {
     const hash = await sha256Hex(rawToken);
     const u = await redis.get<unknown>(`${APP_TOKEN_KEY_PREFIX}${hash}`);
-    return typeof u === 'string' && HN_USERNAME_RE.test(u) ? u : null;
+    const str = typeof u === 'number' ? String(u) : u;
+    return typeof str === 'string' && HN_USERNAME_RE.test(str) ? str : null;
   };
 }
 

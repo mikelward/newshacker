@@ -140,11 +140,16 @@ export function listQueue(username: string): QueuedHnFavoriteAction[] {
 // same id: if it cancels the pending action, both are dropped; if it
 // matches, the existing entry stays (idempotent re-enqueue — no
 // reason to reset attempts or bump nextAttemptAt).
+export interface EnqueueOptions {
+  inFlightAction?: HnFavoriteAction;
+}
+
 export function enqueue(
   username: string,
   action: HnFavoriteAction,
   id: number,
   now: number = Date.now(),
+  opts?: EnqueueOptions,
 ): void {
   const current = readRaw(username);
   const existing = current.find((e) => e.id === id);
@@ -152,6 +157,26 @@ export function enqueue(
     if (existing.action === action) {
       // Duplicate — leave the existing entry alone so its retry
       // schedule isn't reset by a no-op re-enqueue.
+      return;
+    }
+    if (opts?.inFlightAction) {
+      // An action for this id is already in flight to HN, so we cannot
+      // cancel locally — replace the queued entry with the latest desired
+      // action. If it opposes the in-flight POST, the worker sends it next;
+      // if it matches the in-flight POST (e.g. fav → unfav → fav), keeping it
+      // ensures a transient failure of the in-flight POST is still retried
+      // while a 204 drops it cleanly.
+      const replacement: QueuedHnFavoriteAction = {
+        id,
+        action,
+        at: now,
+        attempts: 0,
+        nextAttemptAt: now,
+      };
+      writeRaw(
+        username,
+        current.map((e) => (e.id === id ? replacement : e)),
+      );
       return;
     }
     // Canceling op — drop the pending one, don't add the new one.
@@ -182,9 +207,15 @@ export function peekReady(
     .map((e) => ({ ...e }));
 }
 
-export function drop(username: string, id: number): void {
+export function drop(
+  username: string,
+  id: number,
+  expectedAction?: HnFavoriteAction,
+): void {
   const current = readRaw(username);
-  const next = current.filter((e) => e.id !== id);
+  const next = current.filter(
+    (e) => !(e.id === id && (!expectedAction || e.action === expectedAction)),
+  );
   if (next.length === current.length) return;
   writeRaw(username, next);
 }
@@ -198,9 +229,12 @@ export function markFailure(
   id: number,
   error: string,
   now: number = Date.now(),
+  expectedAction?: HnFavoriteAction,
 ): boolean {
   const current = readRaw(username);
-  const idx = current.findIndex((e) => e.id === id);
+  const idx = current.findIndex(
+    (e) => e.id === id && (!expectedAction || e.action === expectedAction),
+  );
   if (idx === -1) return false;
   const entry = current[idx];
   const attempts = entry.attempts + 1;

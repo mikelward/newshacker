@@ -68,6 +68,7 @@ interface Runtime {
   // worker until the next start() — the local session is dead and
   // further attempts will keep 401-ing without making progress.
   stalledOnAuth: boolean;
+  inFlight: { id: number; action: HnFavoriteAction } | null;
 }
 
 let runtime: Runtime | null = null;
@@ -217,6 +218,7 @@ async function processOne(
   },
 ): Promise<'stop' | 'continue'> {
   const startedAt = Date.now();
+  rt.inFlight = { id: entry.id, action: entry.action };
   let res: Response;
   try {
     res = await rt.fetchImpl('/api/hn-favorite', {
@@ -226,7 +228,7 @@ async function processOne(
     });
   } catch (e) {
     const msg = e instanceof Error ? e.message : 'network error';
-    markFailure(rt.username, entry.id, msg);
+    markFailure(rt.username, entry.id, msg, Date.now(), entry.action);
     lastWorkerAttempt = {
       at: startedAt,
       id: entry.id,
@@ -235,10 +237,17 @@ async function processOne(
       error: msg,
     };
     return 'continue';
+  } finally {
+    if (
+      rt.inFlight?.id === entry.id &&
+      rt.inFlight.action === entry.action
+    ) {
+      rt.inFlight = null;
+    }
   }
 
   if (res.status === 204 || res.ok) {
-    dropFromQueue(rt.username, entry.id);
+    dropFromQueue(rt.username, entry.id, entry.action);
     lastWorkerAttempt = {
       at: startedAt,
       id: entry.id,
@@ -269,7 +278,7 @@ async function processOne(
     // Client-side bug or a permanently-bad request — dropping is
     // safer than looping. 404/405 shouldn't happen in practice but
     // treat them as terminal for defense-in-depth.
-    dropFromQueue(rt.username, entry.id);
+    dropFromQueue(rt.username, entry.id, entry.action);
     lastWorkerAttempt = {
       at: startedAt,
       id: entry.id,
@@ -282,7 +291,13 @@ async function processOne(
   }
 
   // 429, 502, 503, 504, or any other transient — retry.
-  markFailure(rt.username, entry.id, `status ${res.status}`);
+  markFailure(
+    rt.username,
+    entry.id,
+    `status ${res.status}`,
+    Date.now(),
+    entry.action,
+  );
   lastWorkerAttempt = {
     at: startedAt,
     id: entry.id,
@@ -326,7 +341,11 @@ export function enqueueHnFavoriteAction(
   action: HnFavoriteAction,
   id: number,
 ): void {
-  enqueueToQueue(username, action, id);
+  const inFlightAction =
+    runtime?.username === username && runtime.inFlight?.id === id
+      ? runtime.inFlight.action
+      : undefined;
+  enqueueToQueue(username, action, id, Date.now(), { inFlightAction });
   if (runtime?.username === username) void tick();
 }
 
@@ -351,6 +370,7 @@ export async function startHnFavoritesSync(
     unsubscribeOnline: null,
     unsubscribeVisibility: null,
     stalledOnAuth: false,
+    inFlight: null,
   };
 
   runtime.unsubscribeOnline = subscribeOnline((online) => {

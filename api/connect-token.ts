@@ -189,7 +189,8 @@ function createDefaultStore(): TokenStore | null {
   return {
     async usernameForHash(hash) {
       const u = await redis.get<unknown>(`${TOKEN_KEY_PREFIX}${hash}`);
-      return typeof u === 'string' && HN_USERNAME_RE.test(u) ? u : null;
+      const str = typeof u === 'number' ? String(u) : u;
+      return typeof str === 'string' && HN_USERNAME_RE.test(str) ? str : null;
     },
     listForUser: readList,
     async add(username, rec) {
