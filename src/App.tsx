@@ -7,6 +7,7 @@ import { AppHeader } from './components/AppHeader';
 import { AppUpdateWatcher } from './components/AppUpdateWatcher';
 import { StorageFailureWatcher } from './components/StorageFailureWatcher';
 import { ScrollToTop } from './components/ScrollToTop';
+import { PageTransition } from './components/PageTransition';
 import { FeedBarProvider } from './components/FeedBarContext';
 import { KeyboardShortcutsOverlay } from './components/KeyboardShortcutsOverlay';
 import { HotStoryList, StoryList } from './components/StoryList';
@@ -131,12 +132,22 @@ export default function App() {
           <HnFavoritesSyncBridge />
           <ScrollToTop />
           <AppHeader />
-          <main className="app-main">
-            {/* The fallback matches the pages' own loading convention
-                (AdminPage / SearchPage / UserPage all render an aria-busy
-                paragraph while their data loads), so a slow chunk fetch
-                reads as the same brief loading state. */}
-            <Suspense fallback={<p aria-busy="true">Loading…</p>}>
+          {/* The fallback matches the pages' own loading convention
+              (AdminPage / SearchPage / UserPage all render an aria-busy
+              paragraph while their data loads), so a slow chunk fetch
+              reads as the same brief loading state. It sits outside
+              PageTransition, which remounts each screen: inside, a new
+              screen's lazy chunk would show it mid-slide; out here, React
+              keeps the old screen until the chunk arrives. */}
+          <Suspense
+            fallback={
+              <main className="app-main">
+                <p aria-busy="true">Loading…</p>
+              </main>
+            }
+          >
+            <PageTransition>
+              <main className="app-main">
               <Routes>
                 {/* `/` renders the user's chosen home feed inline (top or
                     hot, default top) — same chrome as the deep-link route
@@ -177,8 +188,9 @@ export default function App() {
                 <Route path="/:feed" element={<FeedPage />} />
                 <Route path="*" element={<NotFoundPage />} />
               </Routes>
-            </Suspense>
-          </main>
+              </main>
+            </PageTransition>
+          </Suspense>
           <KeyboardShortcutsOverlay />
         </FeedBarProvider>
       </LoginDialogProvider>

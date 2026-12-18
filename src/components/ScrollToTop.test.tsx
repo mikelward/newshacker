@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router';
-import { useEffect } from 'react';
+import { useEffect, useLayoutEffect } from 'react';
 import { ScrollToTop } from './ScrollToTop';
 
 function NavigateOnMount({ to }: { to: string }) {
@@ -38,6 +38,29 @@ describe('<ScrollToTop>', () => {
       </MemoryRouter>,
     );
     expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
+  });
+
+  it('scrolls to top before the new page is laid out', () => {
+    // The browser snapshots the new screen for the slide right after
+    // React's layout effects (PageTransition). Scrolling later, in a
+    // passive effect, made the page jump once the slide had finished.
+    let scrolledByLayout: boolean | undefined;
+    function Item() {
+      useLayoutEffect(() => {
+        scrolledByLayout = scrollToSpy.mock.calls.length > 0;
+      }, []);
+      return <div>item</div>;
+    }
+    render(
+      <MemoryRouter initialEntries={['/top']}>
+        <ScrollToTop />
+        <Routes>
+          <Route path="/top" element={<NavigateOnMount to="/item/1" />} />
+          <Route path="/item/:id" element={<Item />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(scrolledByLayout).toBe(true);
   });
 
   it('scrolls to top on a PUSH to the same pathname', () => {
