@@ -510,6 +510,7 @@ diagnosing.
    - Sticky header with the orange "n" tile mark (home-indicator variant), wordmark, and current feed name.
    - Top nav tabs for feed switching, integrated into the header.
    - Back button on thread/user pages.
+   - Screen transitions: a new screen slides in (an eighth of the width plus a fade, 250 ms), matching the Android apps; Back and forward don't animate, leaving the phone's back-swipe animation to the browser. React's `<ViewTransition>` drives it (`PageTransition`); see NAVIGATION.md.
 
 ### Accounts (shipped)
 
