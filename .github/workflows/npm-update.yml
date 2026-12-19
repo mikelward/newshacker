@@ -28,6 +28,7 @@ jobs:
       contents: write
       pull-requests: write
       actions: write
+      issues: write
     with:
       # The batch's PR is opened by GITHUB_TOKEN, which starts no
       # `on: pull_request` workflow, so every check its ruleset requires has
