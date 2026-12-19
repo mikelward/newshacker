@@ -37,17 +37,17 @@ const dispatchedWorkflows = (): string[] => {
 describe('npm-update caller', () => {
   it('can be run by hand as well as on the schedule', () => {
     // Without workflow_dispatch the only way to run it is to wait for
-    // Saturday, or push a commit editing the cron — which is how a
+    // the next run, or push a commit editing the cron — which is how a
     // scheduled job becomes a job nobody can test.
     expect(workflow).toMatch(/^\s*workflow_dispatch:/m);
   });
 
-  it('runs on a schedule, on Saturdays', () => {
-    // The DAY is the decision and is asserted; the hour and the
+  it('runs on a schedule, every day', () => {
+    // Running daily is the decision and is asserted; the hour and the
     // deliberately off-the-hour minute are tuning, so they stay free.
     const cron = workflow.match(/^\s*- cron: '(.+)'/m);
     expect(cron).not.toBeNull();
-    expect(cron![1].trim().split(/\s+/)[4]).toBe('6');
+    expect(cron![1].trim().split(/\s+/).slice(2)).toEqual(['*', '*', '*']);
   });
 
   it('names zizmor.yml among the workflows the hub must dispatch', () => {
