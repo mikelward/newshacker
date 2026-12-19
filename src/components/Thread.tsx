@@ -48,6 +48,11 @@ import { ThreadSkeleton } from './Skeletons';
 import { ErrorState, EmptyState } from './States';
 import { StoryRowMenu, type StoryRowMenuItem } from './StoryRowMenu';
 import { TooltipButton } from './TooltipButton';
+import {
+  isSecurityChallengeError,
+  reloadForSecurityChallenge,
+  SECURITY_CHALLENGE_MESSAGE,
+} from '../lib/securityChallenge';
 import './Thread.css';
 
 interface Props {
@@ -242,6 +247,9 @@ function ShareIcon() {
 }
 
 function summaryErrorDetail(error: unknown): string {
+  if (isSecurityChallengeError(error)) {
+    return SECURITY_CHALLENGE_MESSAGE;
+  }
   if (error instanceof SummaryError) {
     switch (error.reason) {
       case 'source_timeout':
@@ -267,6 +275,9 @@ function summaryErrorDetail(error: unknown): string {
 }
 
 function commentsSummaryErrorDetail(error: unknown): string {
+  if (isSecurityChallengeError(error)) {
+    return SECURITY_CHALLENGE_MESSAGE;
+  }
   if (error instanceof CommentsSummaryError && error.reason === 'rate_limited') {
     return 'Too many requests — try again later.';
   }
@@ -424,13 +435,24 @@ function SummaryCard({ storyId }: { storyId: number }) {
               return detail ? ` ${detail}` : '';
             })()}
           </p>
-          <button
-            type="button"
-            className="thread__summary-retry"
-            onClick={() => refetch()}
-          >
-            Retry
-          </button>
+          {isSecurityChallengeError(error) ? (
+            <TooltipButton
+              type="button"
+              className="thread__summary-retry"
+              tooltip="Reload page"
+              onClick={() => void reloadForSecurityChallenge()}
+            >
+              Reload
+            </TooltipButton>
+          ) : (
+            <button
+              type="button"
+              className="thread__summary-retry"
+              onClick={() => refetch()}
+            >
+              Retry
+            </button>
+          )}
         </div>
       ) : null}
       {data ? (
@@ -545,13 +567,24 @@ function CommentsSummaryCard({ storyId }: { storyId: number }) {
               return detail ? ` ${detail}` : '';
             })()}
           </p>
-          <button
-            type="button"
-            className="thread__summary-retry"
-            onClick={() => refetch()}
-          >
-            Retry
-          </button>
+          {isSecurityChallengeError(error) ? (
+            <TooltipButton
+              type="button"
+              className="thread__summary-retry"
+              tooltip="Reload page"
+              onClick={() => void reloadForSecurityChallenge()}
+            >
+              Reload
+            </TooltipButton>
+          ) : (
+            <button
+              type="button"
+              className="thread__summary-retry"
+              onClick={() => refetch()}
+            >
+              Retry
+            </button>
+          )}
         </div>
       ) : null}
       {data ? (

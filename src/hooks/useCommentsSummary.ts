@@ -1,5 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { trackedFetch } from '../lib/networkStatus';
+import {
+  isSecurityChallengeResponse,
+  SecurityChallengeError,
+} from '../lib/securityChallenge';
 // Both summary hooks share the same freshness/retention pair: they are
 // warmed by the same cron on the same cadence (see
 // `api/warm-summaries.ts` and CRON.md), so the knobs must stay aligned.
@@ -39,6 +43,9 @@ async function fetchCommentsSummary(
   signal?: AbortSignal,
 ): Promise<CommentsSummaryResult> {
   const res = await trackedFetch(`/api/comments-summary?id=${storyId}`, { signal });
+  if (isSecurityChallengeResponse(res)) {
+    throw new SecurityChallengeError();
+  }
   if (!res.ok) {
     let message = 'Summarization failed';
     let reason: CommentsSummaryErrorReason | undefined;

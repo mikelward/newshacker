@@ -3,6 +3,7 @@ import { Link } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CloudSyncDebugPanel } from '../components/CloudSyncDebugPanel';
 import { LoadingState } from '../components/States';
+import { TooltipButton } from '../components/TooltipButton';
 import { HnFavoritesSyncDebugPanel } from '../components/HnFavoritesSyncDebugPanel';
 import { buildCommitTime } from '../lib/buildInfo';
 import { formatTimeAgo } from '../lib/format';
@@ -11,6 +12,13 @@ import {
   getPersistRestoreFailure,
 } from '../lib/idbPersister';
 import { getThreadOpenRecords } from '../lib/threadOpenStats';
+import {
+  isSecurityChallengeError,
+  isSecurityChallengeResponse,
+  reloadForSecurityChallenge,
+  SECURITY_CHALLENGE_MESSAGE,
+  SecurityChallengeError,
+} from '../lib/securityChallenge';
 import './DebugPage.css';
 
 function formatChars(chars: number): string {
@@ -47,6 +55,9 @@ interface StatusResponse {
 
 async function fetchStatus(signal?: AbortSignal): Promise<StatusResponse> {
   const res = await fetch('/api/status', { signal });
+  if (isSecurityChallengeResponse(res)) {
+    throw new SecurityChallengeError();
+  }
   if (!res.ok) {
     throw new Error(`Status endpoint returned ${res.status}`);
   }
@@ -114,7 +125,7 @@ export function DebugPage() {
   }
   const families = [...familyCounts.entries()].sort((a, b) => b[1] - a[1]);
   const totalQueries = families.reduce((sum, [, n]) => sum + n, 0);
-  const { data, isLoading, isError, refetch, isFetching } = useQuery({
+  const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
     queryKey: ['debug-status'],
     queryFn: ({ signal }) => fetchStatus(signal),
     staleTime: 0,
@@ -219,14 +230,30 @@ export function DebugPage() {
         <LoadingState showLabel label="Loading status…" />
       ) : isError || !data ? (
         <p role="alert">
-          Could not load status.{' '}
-          <button
-            type="button"
-            className="debug-page__refresh"
-            onClick={() => refetch()}
-          >
-            Retry
-          </button>
+          {isSecurityChallengeError(error) ? (
+            <>
+              {SECURITY_CHALLENGE_MESSAGE}{' '}
+              <TooltipButton
+                type="button"
+                className="debug-page__refresh"
+                tooltip="Reload page"
+                onClick={() => void reloadForSecurityChallenge()}
+              >
+                Reload
+              </TooltipButton>
+            </>
+          ) : (
+            <>
+              Could not load status.{' '}
+              <button
+                type="button"
+                className="debug-page__refresh"
+                onClick={() => refetch()}
+              >
+                Retry
+              </button>
+            </>
+          )}
         </p>
       ) : (
         <>

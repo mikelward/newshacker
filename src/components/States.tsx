@@ -1,18 +1,29 @@
+import { TooltipButton } from './TooltipButton';
 import './States.css';
 
 interface ErrorStateProps {
   message: string;
   onRetry?: () => void;
+  retryLabel?: string;
 }
 
-export function ErrorState({ message, onRetry }: ErrorStateProps) {
+export function ErrorState({
+  message,
+  onRetry,
+  retryLabel = 'Retry',
+}: ErrorStateProps) {
   return (
     <div className="state state--error" role="alert" data-testid="error-state">
       <p className="state__message">{message}</p>
       {onRetry ? (
-        <button type="button" className="retry-btn" onClick={onRetry}>
-          Retry
-        </button>
+        <TooltipButton
+          type="button"
+          className="retry-btn"
+          tooltip={retryLabel}
+          onClick={onRetry}
+        >
+          {retryLabel}
+        </TooltipButton>
       ) : null}
     </div>
   );

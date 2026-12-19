@@ -1,5 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { trackedFetch } from '../lib/networkStatus';
+import {
+  isSecurityChallengeResponse,
+  SecurityChallengeError,
+} from '../lib/securityChallenge';
 
 // Retention: how long the React Query in-memory + persister cache keeps
 // a summary alive for *non-pinned* stories. Pinned stories are locked
@@ -94,6 +98,9 @@ async function fetchSummary(
   signal?: AbortSignal,
 ): Promise<SummaryResult> {
   const res = await trackedFetch(`/api/summary?id=${storyId}`, { signal });
+  if (isSecurityChallengeResponse(res)) {
+    throw new SecurityChallengeError();
+  }
   if (!res.ok) {
     let message = 'Summarization failed';
     let reason: SummaryErrorReason | undefined;

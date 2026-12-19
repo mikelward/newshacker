@@ -64,4 +64,26 @@ describe('useSummary fetch error parsing', () => {
     expect(err).toBeInstanceOf(SummaryError);
     expect((err as SummaryError).reason).toBe('rate_limited');
   });
+
+  it('throws SecurityChallengeError on Vercel security checkpoint 429 HTML', async () => {
+    const { SecurityChallengeError } = await import('../lib/securityChallenge');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response('<html>Vercel Security Checkpoint</html>', {
+          status: 429,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-vercel-mitigated': 'challenge',
+          },
+        }),
+      ),
+    );
+
+    const err = await _fetchSummaryForTests(7).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(SecurityChallengeError);
+  });
 });
