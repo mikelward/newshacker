@@ -90,9 +90,9 @@ describe('npm-update caller', () => {
     // this caller's grant is the ceiling every job downscopes from. A
     // grant that's missing one of these silently breaks whichever hub job
     // needs it (the update job needs none of these; the publish job needs
-    // all three); a grant that's wider than this hands the hub job more
-    // than it asks for. The whole block is captured and compared, so a
-    // FOURTH scope appended after `actions: write` fails here too — a plain
+    // the first three, the report job `issues: write`); a grant that's
+    // wider than this hands the hub job more than it asks for. The whole block is captured and compared, so a
+    // FIFTH scope appended after `issues: write` fails here too — a plain
     // "these three lines appear somewhere, consecutively" match would still
     // pass with one added. Captured rather than anchored to end-of-file:
     // the grant is no longer the workflow's last section now that the job
@@ -102,7 +102,7 @@ describe('npm-update caller', () => {
     const grant = jobs.match(/permissions:\n((?: {6}[a-z-]+: \S+\n)+)/);
     expect(grant).not.toBeNull();
     expect(grant![1]).toBe(
-      '      contents: write\n      pull-requests: write\n      actions: write\n',
+      '      contents: write\n      pull-requests: write\n      actions: write\n      issues: write\n',
     );
   });
 
