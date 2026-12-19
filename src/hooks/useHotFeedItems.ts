@@ -296,10 +296,11 @@ export function useHotFeedItems(
   // last good load.
   const topFailed = topQuery.errorUpdatedAt > topQuery.dataUpdatedAt;
   const newFailed = newQuery.errorUpdatedAt > newQuery.dataUpdatedAt;
+  const pagesFailed = pages.errorUpdatedAt > pages.dataUpdatedAt;
   const { isRefreshing, refreshFailed } = deriveRefreshState({
     hasData: items.length > 0,
     refetching,
-    latestAttemptFailed: topFailed && newFailed,
+    latestAttemptFailed: (topFailed && newFailed) || pagesFailed,
   });
 
   return {
@@ -324,6 +325,9 @@ export function useHotFeedItems(
     // single-source error is *not* an error from this hook's
     // perspective. The infinite query handles its own errors.
     isError: (topQuery.isError && newQuery.isError) || pages.isError,
+    error:
+      pages.error ??
+      (topQuery.isError && newQuery.isError ? topQuery.error : null),
     isFetchingMore: isFetchingNextPage,
     hasMore: !!hasNextPage,
     isRefreshing,

@@ -409,4 +409,32 @@ describe('<DebugPage>', () => {
       screen.getByRole('link', { name: /back to top/i }),
     ).toHaveAttribute('href', '/top');
   });
+
+  it('surfaces a security-check message and Reload button when /api/status is challenged', async () => {
+    const { SECURITY_CHALLENGE_MESSAGE } = await import(
+      '../lib/securityChallenge'
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/status') {
+          return new Response('<html>Vercel Security Checkpoint</html>', {
+            status: 429,
+            headers: {
+              'content-type': 'text/html; charset=utf-8',
+              'x-vercel-mitigated': 'challenge',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    renderWithProviders(<DebugPage />, { route: '/debug' });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(SECURITY_CHALLENGE_MESSAGE);
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
+  });
 });

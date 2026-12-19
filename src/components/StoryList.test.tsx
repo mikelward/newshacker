@@ -456,4 +456,46 @@ describe('<StoryListImpl> feed refresh status', () => {
       screen.getByLabelText('Loading stories'),
     ).toHaveAttribute('aria-busy', 'true');
   });
+
+  it('surfaces a security-check error and Reload button when loading is challenged', async () => {
+    const { SecurityChallengeError, SECURITY_CHALLENGE_MESSAGE } = await import(
+      '../lib/securityChallenge'
+    );
+    renderWithProviders(
+      <StoryListImpl
+        feedItems={makeFeedItems({
+          items: [],
+          allIds: [1],
+          totalIds: 1,
+          isError: true,
+          error: new SecurityChallengeError(),
+        })}
+        sourceFeed="top"
+        hotThresholds={DEFAULT_HOT_THRESHOLDS}
+      />,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      SECURITY_CHALLENGE_MESSAGE,
+    );
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
+  });
+
+  it('surfaces a security-check message and Reload button when a refresh is challenged', async () => {
+    const { SecurityChallengeError, SECURITY_CHALLENGE_MESSAGE } = await import(
+      '../lib/securityChallenge'
+    );
+    renderWithProviders(
+      <StoryListImpl
+        feedItems={makeFeedItems({
+          refreshFailed: true,
+          error: new SecurityChallengeError(),
+        })}
+        sourceFeed="top"
+        hotThresholds={DEFAULT_HOT_THRESHOLDS}
+      />,
+    );
+    const strip = screen.getByTestId('feed-refresh');
+    expect(strip).toHaveTextContent(SECURITY_CHALLENGE_MESSAGE);
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
+  });
 });

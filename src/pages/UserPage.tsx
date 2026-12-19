@@ -6,6 +6,11 @@ import { formatTimeAgo } from '../lib/format';
 import { sanitizeCommentHtml } from '../lib/sanitize';
 import { UserSkeleton } from '../components/Skeletons';
 import { ErrorState, EmptyState } from '../components/States';
+import {
+  isSecurityChallengeError,
+  reloadForSecurityChallenge,
+  SECURITY_CHALLENGE_MESSAGE,
+} from '../lib/securityChallenge';
 import './UserPage.css';
 
 const RECENT_COMMENT_COUNT = 5;
@@ -152,6 +157,7 @@ export function UserPage() {
     data: recentItems,
     isLoading: isRecentLoading,
     isError: isRecentError,
+    error: recentError,
     refetch: refetchRecent,
   } = useQuery({
     queryKey: ['user', id, 'recent', submittedHead.join(',')],
@@ -253,10 +259,18 @@ export function UserPage() {
           {sectionLoading ? (
             <p className="user-page__recent-status">Loading recent comments…</p>
           ) : isRecentError ? (
-            <ErrorState
-              message="Could not load recent comments."
-              onRetry={() => refetchRecent()}
-            />
+            isSecurityChallengeError(recentError) ? (
+              <ErrorState
+                message={SECURITY_CHALLENGE_MESSAGE}
+                retryLabel="Reload"
+                onRetry={() => void reloadForSecurityChallenge()}
+              />
+            ) : (
+              <ErrorState
+                message="Could not load recent comments."
+                onRetry={() => refetchRecent()}
+              />
+            )
           ) : groups.length > 0 ? (
             <ol className="user-page__recent-groups">
               {groups.map((g) => (

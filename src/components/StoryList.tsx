@@ -43,6 +43,11 @@ import { pullNow as cloudSyncPullNow } from '../lib/cloudSync';
 import { checkForServiceWorkerUpdate } from '../lib/swUpdate';
 import { useFeedBar } from '../hooks/useFeedBar';
 import { useHideOnScroll, useStickyBottomBar } from '../hooks/useFeedSettings';
+import {
+  isSecurityChallengeError,
+  reloadForSecurityChallenge,
+  SECURITY_CHALLENGE_MESSAGE,
+} from '../lib/securityChallenge';
 import './StoryList.css';
 
 // Keep in sync with the `story-list__item--sweeping` animation duration
@@ -1099,6 +1104,7 @@ export function StoryListImpl({
   // the load-related affordances sit together. The /tuning Preview
   // (readOnly) opts out — it has its own chrome and isn't a reading
   // surface.
+  const securityChallenge = isSecurityChallengeError(feedItems.error);
   const refreshStatus =
     readOnly || !(isRefreshing || refreshFailed) ? null : (
       <div
@@ -1111,6 +1117,20 @@ export function StoryListImpl({
           <span className="feed-refresh__msg">
             Offline — showing cached stories.
           </span>
+        ) : refreshFailed && securityChallenge ? (
+          <>
+            <span className="feed-refresh__msg">
+              {SECURITY_CHALLENGE_MESSAGE}
+            </span>
+            <TooltipButton
+              type="button"
+              className="feed-refresh__retry"
+              tooltip="Reload page"
+              onClick={() => void reloadForSecurityChallenge()}
+            >
+              Reload
+            </TooltipButton>
+          </>
         ) : refreshFailed ? (
           <>
             <span className="feed-refresh__msg">Couldn’t load new stories.</span>
@@ -1156,7 +1176,15 @@ export function StoryListImpl({
     return (
       <>
         {toolbar}
-        <ErrorState message="Could not load stories." onRetry={refetch} />
+        {securityChallenge ? (
+          <ErrorState
+            message={SECURITY_CHALLENGE_MESSAGE}
+            retryLabel="Reload"
+            onRetry={() => void reloadForSecurityChallenge()}
+          />
+        ) : (
+          <ErrorState message="Could not load stories." onRetry={refetch} />
+        )}
       </>
     );
   }

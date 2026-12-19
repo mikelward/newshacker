@@ -25,6 +25,11 @@ import { pullNow as cloudSyncPullNow } from '../lib/cloudSync';
 import { checkForServiceWorkerUpdate } from '../lib/swUpdate';
 import { markCommentsOpenedId } from '../lib/openedStories';
 import { prefetchPinnedStory } from '../lib/pinnedStoryPrefetch';
+import {
+  isSecurityChallengeError,
+  reloadForSecurityChallenge,
+  SECURITY_CHALLENGE_MESSAGE,
+} from '../lib/securityChallenge';
 import './StoryList.css';
 
 interface Props {
@@ -186,10 +191,18 @@ export function LibraryStoryList({
     return (
       <>
         {toolbar}
-        <ErrorState
-          message="Could not load stories."
-          onRetry={() => items.refetch()}
-        />
+        {isSecurityChallengeError(items.error) ? (
+          <ErrorState
+            message={SECURITY_CHALLENGE_MESSAGE}
+            retryLabel="Reload"
+            onRetry={() => void reloadForSecurityChallenge()}
+          />
+        ) : (
+          <ErrorState
+            message="Could not load stories."
+            onRetry={() => items.refetch()}
+          />
+        )}
       </>
     );
   }
