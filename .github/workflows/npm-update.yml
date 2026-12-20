@@ -8,11 +8,11 @@ name: npm update
 
 on:
   schedule:
-    # 06:17 UTC daily. Actions cron is best-effort and can be delayed by
-    # tens of minutes under load, which is fine for a daily chore — and the
-    # off-the-hour minute is deliberate, since the top of the hour is the most
-    # congested slot on the shared scheduler and the most likely to be delayed.
-    - cron: '17 6 * * *'
+    # Wednesdays and Saturdays at 07:43 UTC. Each repository has its own
+    # hour and minute, never the top of the hour, so the fleet's batches
+    # don't reach the package registries together: started in the same
+    # minute, they got Maven Central's rate limit (HTTP 429) on 2026-12-20.
+    - cron: '43 7 * * 3,6'
   workflow_dispatch:
 
 permissions: {}
