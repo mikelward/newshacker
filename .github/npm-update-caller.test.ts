@@ -42,12 +42,12 @@ describe('npm-update caller', () => {
     expect(workflow).toMatch(/^\s*workflow_dispatch:/m);
   });
 
-  it('runs on a schedule, every day', () => {
-    // Running daily is the decision and is asserted; the hour and the
+  it('runs on a schedule, on Wednesdays and Saturdays', () => {
+    // Wednesdays and Saturdays is the decision and is asserted; the hour and the
     // deliberately off-the-hour minute are tuning, so they stay free.
     const cron = workflow.match(/^\s*- cron: '(.+)'/m);
     expect(cron).not.toBeNull();
-    expect(cron![1].trim().split(/\s+/).slice(2)).toEqual(['*', '*', '*']);
+    expect(cron![1].trim().split(/\s+/).slice(2)).toEqual(['*', '*', '3,6']);
   });
 
   it('names zizmor.yml among the workflows the hub must dispatch', () => {
