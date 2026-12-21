@@ -5,16 +5,13 @@
 // TODO.md *Threshold tuning telemetry*.
 //
 // Auth model is deliberately env-dependent:
-//   - production: requires the `hn_session` cookie. The username is
-//     read straight off the cookie's `username&hash` prefix — no HN
-//     round-trip on this hot path. The `/api/admin` round-trip
-//     pattern exists to defend sensitive *reads* (Jina balances,
-//     etc.) against a forged cookie; for an append-only telemetry
-//     write, the worst case of accepting a forged cookie is "noise
-//     in the operator's own dataset" — bad but not catastrophic,
-//     and not worth doubling HN traffic over. The matching read
-//     endpoint (`/api/admin-telemetry-events`) does still
-//     round-trip because that one returns data.
+//   - production: requires a signed-in session: the `hn_session`
+//     cookie plus the signature /api/login issued with it (see
+//     verifiedSessionValue below). The username comes from the
+//     cookie's `username&hash` prefix once the signature checks out,
+//     with no HN round-trip on this hot path. The matching read
+//     endpoint (`/api/admin-telemetry-events`) round-trips to HN
+//     because it returns operator data.
 //   - preview: accept anonymous events too. The Vercel preview URL
 //     is the operator's own staging area, so collecting from any
 //     visitor is fine and helps top up sparse datasets. Anonymous
@@ -57,6 +54,7 @@
 // have a worse problem (it's been tried twice and broken in
 // production both times).
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Redis } from '@upstash/redis';
 
 const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME ?? 'hn_session';
@@ -122,6 +120,66 @@ function usernameFromSessionValue(value: string | undefined): string | null {
   const amp = value.indexOf('&');
   const candidate = amp === -1 ? value : value.slice(0, amp);
   return HN_USERNAME_RE.test(candidate) ? candidate : null;
+}
+
+const LOG_TAG = 'api/admin-telemetry-action';
+
+// --- Signed session cookie -------------------------------------------------
+// /api/login issues `hn_session` (the raw HN cookie value, which the HN-proxy
+// endpoints forward to news.ycombinator.com unchanged) alongside
+// `hn_session_sig`, an HMAC-SHA256 of that value keyed by SESSION_SECRET.
+// Anyone can type a cookie into devtools, but only the server can produce a
+// matching signature, so a session is trusted only when the two agree.
+// Unsigned or mis-signed cookies read as signed out.
+//
+// Duplicated in api/login.ts, api/me.ts, api/sync.ts, api/connect-token.ts and
+// api/admin-telemetry-action.ts (Vercel drops cross-file api/ imports; see
+// api/imports.test.ts). Keep the copies in sync.
+const SESSION_SIG_COOKIE_NAME = `${SESSION_COOKIE_NAME}_sig`;
+const SESSION_SIG_CONTEXT = 'newshacker-session-v1:';
+// Used only when SESSION_SECRET is unset in local dev / tests (the same modes
+// isOpenCronAccessAllowed in api/warm-summaries.ts treats as dev), so login
+// works out of the box there. Never used in production or preview.
+const DEV_SESSION_SECRET = 'newshacker-dev-only-session-secret';
+
+function isDevSessionSecretAllowed(): boolean {
+  return (
+    process.env.NODE_ENV === 'development' ||
+    process.env.NODE_ENV === 'test' ||
+    process.env.VERCEL_ENV === 'development'
+  );
+}
+
+// The signing key, or null when none is configured in a deployed
+// environment — in which case every cookie-based session fails closed.
+function sessionSecret(): string | null {
+  const secret = process.env.SESSION_SECRET;
+  if (secret) return secret;
+  if (isDevSessionSecretAllowed()) return DEV_SESSION_SECRET;
+  console.error(
+    `[${LOG_TAG}] SESSION_SECRET is not set; treating every session cookie as signed out`,
+  );
+  return null;
+}
+
+function signSessionValue(value: string, secret: string): string {
+  return createHmac('sha256', secret)
+    .update(SESSION_SIG_CONTEXT + value)
+    .digest('hex');
+}
+
+// The `hn_session` value when its signature checks out, else null.
+// Constant-time compare so the signature can't be guessed byte by byte.
+function verifiedSessionValue(cookies: Record<string, string>): string | null {
+  const value = cookies[SESSION_COOKIE_NAME];
+  const sig = cookies[SESSION_SIG_COOKIE_NAME];
+  if (!value || !sig) return null;
+  const secret = sessionSecret();
+  if (!secret) return null;
+  const expected = Buffer.from(signSessionValue(value, secret), 'utf8');
+  const given = Buffer.from(sig, 'utf8');
+  if (given.length !== expected.length) return null;
+  return timingSafeEqual(given, expected) ? value : null;
 }
 
 function deployEnv(): string {
@@ -260,7 +318,9 @@ export async function handleTelemetryAction(
     );
   }
   const cookies = parseCookieHeader(request.headers.get('cookie'));
-  const username = usernameFromSessionValue(cookies[SESSION_COOKIE_NAME]);
+  const username = usernameFromSessionValue(
+    verifiedSessionValue(cookies) ?? undefined,
+  );
   if (env === 'production' && !username) {
     // Silently no-op — don't echo back "telemetry needs an auth
     // cookie" since the endpoint's existence is itself something

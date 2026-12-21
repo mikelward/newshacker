@@ -10,9 +10,9 @@
 // cookie in the loop (SameSite/ITP make the cross-site cookie unreliable). The
 // token is a bearer credential scoped to the same data the cookie already
 // reaches — the user's Pinned/Favorite/Hidden/Done sync lists — so minting one
-// is gated on exactly the auth `/api/sync` itself uses: the presence of a valid
-// `hn_session` cookie is taken as proof of intent (same stance as api/me.ts and
-// api/sync.ts; we don't re-round-trip to HN here). This is the B2 ("paste a
+// is gated on exactly the cookie auth `/api/sync` itself uses: an `hn_session`
+// cookie carrying the signature /api/login issued with it (same check as
+// api/me.ts and api/sync.ts; no HN round-trip). This is the B2 ("paste a
 // token") design; see SPEC § "Connecting a companion app". A future B3
 // (OAuth-style authorize handshake) would issue tokens through this same store,
 // so the sync-side bearer branch and Redis layout below are the durable half.
@@ -22,6 +22,7 @@
 // api/imports.test.ts and the file header in api/summary.ts. The token-hashing
 // and Redis-key logic is duplicated in api/sync.ts's bearer branch on purpose.
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Redis } from '@upstash/redis';
 
 const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME ?? 'hn_session';
@@ -107,6 +108,66 @@ function usernameFromSessionValue(value: string | undefined): string | null {
   const amp = value.indexOf('&');
   const candidate = amp === -1 ? value : value.slice(0, amp);
   return HN_USERNAME_RE.test(candidate) ? candidate : null;
+}
+
+const LOG_TAG = 'api/connect-token';
+
+// --- Signed session cookie -------------------------------------------------
+// /api/login issues `hn_session` (the raw HN cookie value, which the HN-proxy
+// endpoints forward to news.ycombinator.com unchanged) alongside
+// `hn_session_sig`, an HMAC-SHA256 of that value keyed by SESSION_SECRET.
+// Anyone can type a cookie into devtools, but only the server can produce a
+// matching signature, so a session is trusted only when the two agree.
+// Unsigned or mis-signed cookies read as signed out.
+//
+// Duplicated in api/login.ts, api/me.ts, api/sync.ts, api/connect-token.ts and
+// api/admin-telemetry-action.ts (Vercel drops cross-file api/ imports; see
+// api/imports.test.ts). Keep the copies in sync.
+const SESSION_SIG_COOKIE_NAME = `${SESSION_COOKIE_NAME}_sig`;
+const SESSION_SIG_CONTEXT = 'newshacker-session-v1:';
+// Used only when SESSION_SECRET is unset in local dev / tests (the same modes
+// isOpenCronAccessAllowed in api/warm-summaries.ts treats as dev), so login
+// works out of the box there. Never used in production or preview.
+const DEV_SESSION_SECRET = 'newshacker-dev-only-session-secret';
+
+function isDevSessionSecretAllowed(): boolean {
+  return (
+    process.env.NODE_ENV === 'development' ||
+    process.env.NODE_ENV === 'test' ||
+    process.env.VERCEL_ENV === 'development'
+  );
+}
+
+// The signing key, or null when none is configured in a deployed
+// environment — in which case every cookie-based session fails closed.
+function sessionSecret(): string | null {
+  const secret = process.env.SESSION_SECRET;
+  if (secret) return secret;
+  if (isDevSessionSecretAllowed()) return DEV_SESSION_SECRET;
+  console.error(
+    `[${LOG_TAG}] SESSION_SECRET is not set; treating every session cookie as signed out`,
+  );
+  return null;
+}
+
+function signSessionValue(value: string, secret: string): string {
+  return createHmac('sha256', secret)
+    .update(SESSION_SIG_CONTEXT + value)
+    .digest('hex');
+}
+
+// The `hn_session` value when its signature checks out, else null.
+// Constant-time compare so the signature can't be guessed byte by byte.
+function verifiedSessionValue(cookies: Record<string, string>): string | null {
+  const value = cookies[SESSION_COOKIE_NAME];
+  const sig = cookies[SESSION_SIG_COOKIE_NAME];
+  if (!value || !sig) return null;
+  const secret = sessionSecret();
+  if (!secret) return null;
+  const expected = Buffer.from(signSessionValue(value, secret), 'utf8');
+  const given = Buffer.from(sig, 'utf8');
+  if (given.length !== expected.length) return null;
+  return timingSafeEqual(given, expected) ? value : null;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -243,7 +304,7 @@ function getDefaultStore(): TokenStore | null {
 
 function authenticate(request: Request): string | null {
   const cookies = parseCookieHeader(request.headers.get('cookie'));
-  return usernameFromSessionValue(cookies[SESSION_COOKIE_NAME]);
+  return usernameFromSessionValue(verifiedSessionValue(cookies) ?? undefined);
 }
 
 export interface ConnectTokenDeps {
