@@ -6,11 +6,9 @@
 // preview anon bucket as separate arrays so the `/admin` view can
 // tag each event with its source when plotting.
 //
-// This endpoint *does* HN-round-trip the cookie (unlike the POST
-// sibling) because it returns operator data — the threat model is
-// the same as `/api/admin`. Without the round-trip, anyone could
-// set `hn_session=mikelward&anything` in devtools and read the
-// telemetry buffer. Per AGENTS.md rule 13.
+// This endpoint HN-round-trips the cookie (the POST sibling checks
+// the session signature instead) because it returns operator data —
+// the threat model is the same as `/api/admin`. Per AGENTS.md rule 13.
 //
 // Per AGENTS.md *Vercel api/ gotchas*, the cookie + HN-verify
 // helpers are copy-pasted from `api/admin.ts` rather than

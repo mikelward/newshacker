@@ -1,11 +1,19 @@
 // POST /api/login — proxy credentials to news.ycombinator.com's /login form,
 // capture the `user=<username>&<hash>` cookie it sets on success, and re-issue
-// it on our own origin as an HTTP-only `hn_session` cookie.
+// it on our own origin as an HTTP-only `hn_session` cookie, together with an
+// HTTP-only `hn_session_sig` cookie holding an HMAC-SHA256 of that value keyed
+// by SESSION_SECRET. Endpoints that trust the username in `hn_session` without
+// asking HN (api/me.ts, api/sync.ts, api/connect-token.ts,
+// api/admin-telemetry-action.ts) accept it only when the signature matches, so
+// a hand-made cookie reads as signed out. `hn_session` itself stays the raw HN
+// value, which the HN-proxy endpoints (vote, favorites, admin) forward as-is.
 //
 // We never store the password anywhere (no logs, no cache); only the opaque
 // HN cookie is persisted, and only as an HTTP-only Set-Cookie on the user's
 // browser. The cookie is what future write endpoints (vote, etc.) will
 // attach server-side when talking to HN.
+
+import { createHmac } from 'node:crypto';
 
 const HN_LOGIN_URL = 'https://news.ycombinator.com/login';
 
@@ -34,6 +42,45 @@ const HN_COOKIE_NAME = process.env.HN_COOKIE_NAME ?? 'user';
 // short enough that a lost device eventually stops being a valid session.
 // HN's own cookie is effectively permanent; we choose our own policy here.
 const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
+
+const LOG_TAG = 'api/login';
+
+// --- Signed session cookie -------------------------------------------------
+// Signing half of the scheme verified in api/me.ts, api/sync.ts,
+// api/connect-token.ts and api/admin-telemetry-action.ts (duplicated, not
+// imported: Vercel drops cross-file api/ imports; see api/imports.test.ts).
+// Keep the name, context string, dev secret and env checks in sync.
+const SESSION_SIG_COOKIE_NAME = `${SESSION_COOKIE_NAME}_sig`;
+const SESSION_SIG_CONTEXT = 'newshacker-session-v1:';
+// Used only when SESSION_SECRET is unset in local dev / tests (the same modes
+// isOpenCronAccessAllowed in api/warm-summaries.ts treats as dev), so login
+// works out of the box there. Never used in production or preview.
+const DEV_SESSION_SECRET = 'newshacker-dev-only-session-secret';
+
+function isDevSessionSecretAllowed(): boolean {
+  return (
+    process.env.NODE_ENV === 'development' ||
+    process.env.NODE_ENV === 'test' ||
+    process.env.VERCEL_ENV === 'development'
+  );
+}
+
+// The signing key, or null when none is configured in a deployed
+// environment — in which case login refuses rather than issue a session
+// no endpoint would accept.
+function sessionSecret(): string | null {
+  const secret = process.env.SESSION_SECRET;
+  if (secret) return secret;
+  if (isDevSessionSecretAllowed()) return DEV_SESSION_SECRET;
+  console.error(`[${LOG_TAG}] SESSION_SECRET is not set; refusing to sign in`);
+  return null;
+}
+
+export function signSessionValue(value: string, secret: string): string {
+  return createHmac('sha256', secret)
+    .update(SESSION_SIG_CONTEXT + value)
+    .digest('hex');
+}
 
 export interface LoginDeps {
   fetchImpl?: typeof fetch;
@@ -98,11 +145,12 @@ export function usernameFromHnCookieValue(value: string | null | undefined): str
 export function serializeSessionCookie(
   value: string,
   maxAgeSeconds = SESSION_MAX_AGE_SECONDS,
+  name: string = SESSION_COOKIE_NAME,
 ): string {
   // Secure is always set — localhost is exempted by modern browsers, so
   // dev-over-http still works; preview/prod are https-only.
   return [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    `${name}=${encodeURIComponent(value)}`,
     'Path=/',
     'HttpOnly',
     'Secure',
@@ -133,6 +181,13 @@ export async function handleLoginRequest(
   }
   if (!password || password.length > MAX_CREDENTIAL_LEN) {
     return json({ error: 'Missing or invalid password' }, 400);
+  }
+
+  // Checked before the password goes anywhere: without a key we couldn't
+  // issue a session any endpoint would accept.
+  const secret = sessionSecret();
+  if (!secret) {
+    return json({ error: 'Sign-in is not configured' }, 503);
   }
 
   const fetchFn = deps.fetchImpl ?? fetch;
@@ -179,11 +234,23 @@ export async function handleLoginRequest(
     return json({ error: 'Could not parse Hacker News response' }, 502);
   }
 
-  return json(
-    { username: parsedUsername },
-    200,
-    { 'set-cookie': serializeSessionCookie(cookieValue) },
+  const headers = new Headers({
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'private, no-store',
+  });
+  headers.append('set-cookie', serializeSessionCookie(cookieValue));
+  headers.append(
+    'set-cookie',
+    serializeSessionCookie(
+      signSessionValue(cookieValue, secret),
+      SESSION_MAX_AGE_SECONDS,
+      SESSION_SIG_COOKIE_NAME,
+    ),
   );
+  return new Response(JSON.stringify({ username: parsedUsername }), {
+    status: 200,
+    headers,
+  });
 }
 
 export async function POST(request: Request): Promise<Response> {

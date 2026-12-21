@@ -1,11 +1,21 @@
 // @vitest-environment node
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   extractHnSessionValue,
   handleLoginRequest,
   serializeSessionCookie,
+  signSessionValue,
   usernameFromHnCookieValue,
 } from './login';
+
+const TEST_SESSION_SECRET = 'test-session-secret';
+
+beforeEach(() => {
+  vi.stubEnv('SESSION_SECRET', TEST_SESSION_SECRET);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function jsonRequest(body: unknown): Request {
   return new Request('https://newshacker.app/api/login', {
@@ -142,11 +152,48 @@ describe('handleLoginRequest', () => {
     );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ username: 'alice' });
-    const setCookie = res.headers.get('set-cookie');
-    expect(setCookie).toMatch(/^hn_session=alice%26hash/);
-    expect(setCookie).toContain('HttpOnly');
-    expect(setCookie).toContain('Secure');
-    expect(setCookie).toContain('SameSite=Lax');
+    const [session, sig] = res.headers.getSetCookie();
+    expect(session).toMatch(/^hn_session=alice%26hash;/);
+    expect(sig).toMatch(
+      new RegExp(`^hn_session_sig=${signSessionValue('alice&hash', TEST_SESSION_SECRET)};`),
+    );
+    for (const cookie of [session, sig]) {
+      expect(cookie).toContain('HttpOnly');
+      expect(cookie).toContain('Secure');
+      expect(cookie).toContain('SameSite=Lax');
+    }
+  });
+
+  it('signs with SESSION_SECRET, so a different key gives a different signature', () => {
+    expect(signSessionValue('alice&hash', 'k1')).toMatch(/^[0-9a-f]{64}$/);
+    expect(signSessionValue('alice&hash', 'k1')).not.toBe(
+      signSessionValue('alice&hash', 'k2'),
+    );
+    expect(signSessionValue('alice&hash', 'k1')).not.toBe(
+      signSessionValue('alice&x', 'k1'),
+    );
+  });
+
+  it('refuses to sign in, without contacting HN, in production when SESSION_SECRET is unset', async () => {
+    vi.stubEnv('SESSION_SECRET', '');
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('VERCEL_ENV', 'production');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetchImpl = vi.fn(async () => hnResponseWithCookie('user=alice&hash; Path=/'));
+    try {
+      const res = await handleLoginRequest(
+        jsonRequest({ username: 'alice', password: 'secret' }),
+        { fetchImpl: fetchImpl as unknown as typeof fetch },
+      );
+      expect(res.status).toBe(503);
+      expect(res.headers.get('set-cookie')).toBeNull();
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(errors).toHaveBeenCalledWith(
+        expect.stringContaining('SESSION_SECRET is not set'),
+      );
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it('returns 502 if HN is unreachable', async () => {

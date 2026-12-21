@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { signSessionValue } from './login';
 import {
   handleSyncRequest,
   mergeAvatar,
@@ -23,9 +24,23 @@ const DEFAULT_HOT: SyncHotThresholds = {
   at: 1000,
 };
 
-const COOKIE = 'hn_session=alice%26hash';
-const UNAUTH_COOKIE = 'hn_session=a'; // too short → rejected
-const OTHER_USER_COOKIE = 'hn_session=bob%26hash';
+
+// Session cookies as /api/login issues them: the raw HN value plus its
+// HMAC signature under SESSION_SECRET (stubbed per test below).
+const TEST_SESSION_SECRET = 'test-session-secret';
+function sessionCookie(value: string, secret = TEST_SESSION_SECRET): string {
+  return `hn_session=${encodeURIComponent(value)}; hn_session_sig=${signSessionValue(value, secret)}`;
+}
+const COOKIE = sessionCookie('alice&hash');
+const UNAUTH_COOKIE = sessionCookie('a'); // too short → rejected
+const OTHER_USER_COOKIE = sessionCookie('bob&hash');
+
+beforeEach(() => {
+  vi.stubEnv('SESSION_SECRET', TEST_SESSION_SECRET);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function request(
   method: 'GET' | 'POST' | 'PUT',
@@ -334,6 +349,67 @@ describe('handleSyncRequest auth', () => {
       { store },
     );
     expect(res.status).toBe(401);
+  });
+
+  it('returns 401 for a hand-made cookie naming another user', async () => {
+    const store = createTestStore();
+    await store.set('alice', {
+      pinned: [{ id: 1, at: 1 }],
+      favorite: [],
+      hidden: [],
+      done: [],
+    });
+    const forged = await handleSyncRequest(
+      request('GET', undefined, 'hn_session=alice%26x'),
+      { store, resolveToken: null },
+    );
+    expect(forged.status).toBe(401);
+    const forgedWrite = await handleSyncRequest(
+      request('POST', { pinned: [{ id: 2, at: 2 }] }, 'hn_session=alice%26x'),
+      { store, resolveToken: null },
+    );
+    expect(forgedWrite.status).toBe(401);
+    expect((await store.get('alice')).pinned).toEqual([{ id: 1, at: 1 }]);
+  });
+
+  it('returns 401 when the signature belongs to a different cookie value', async () => {
+    const store = createTestStore();
+    // Bob's genuine signature pasted next to a cookie naming alice.
+    const bobSig = signSessionValue('bob&hash', TEST_SESSION_SECRET);
+    const res = await handleSyncRequest(
+      request('GET', undefined, `hn_session=alice%26hash; hn_session_sig=${bobSig}`),
+      { store, resolveToken: null },
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 401 for a cookie signed with another key', async () => {
+    const store = createTestStore();
+    const res = await handleSyncRequest(
+      request('GET', undefined, sessionCookie('alice&hash', 'some-other-key')),
+      { store, resolveToken: null },
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 401 for a signed cookie in production when SESSION_SECRET is unset', async () => {
+    const store = createTestStore();
+    vi.stubEnv('SESSION_SECRET', '');
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('VERCEL_ENV', 'production');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await handleSyncRequest(
+        request('GET', undefined, sessionCookie('alice&hash')),
+        { store, resolveToken: null },
+      );
+      expect(res.status).toBe(401);
+      expect(errors).toHaveBeenCalledWith(
+        expect.stringContaining('SESSION_SECRET is not set'),
+      );
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it('returns 405 for unsupported methods', async () => {
