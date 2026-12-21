@@ -234,3 +234,30 @@ describe('sanitizeCommentHtml', () => {
     expect(result).toContain('<code>only code</code>');
   });
 });
+
+describe('sanitizeCommentHtml: markup hidden in an href', () => {
+  // The post-processing passes (paragraph normalization and the
+  // leading-quote strip) work on the serialized string. Engines that don't
+  // escape `<` / `>` inside attribute values when serializing would leave a
+  // literal `</p><img …>` in the href, and the quote strip would cut the
+  // string there, turning attribute text into a live element.
+  const payload =
+    '&gt; quoted <a href="/x</p><img/src/onerror=alert(1)>">l</a><p>reply';
+
+  function parse(html: string): Document {
+    return new DOMParser().parseFromString(html, 'text/html');
+  }
+
+  it('never turns href text into an element', () => {
+    const doc = parse(sanitizeCommentHtml(payload));
+    expect(doc.querySelector('img')).toBeNull();
+    expect(doc.querySelector('[onerror]')).toBeNull();
+  });
+
+  it('keeps no raw angle brackets inside an href', () => {
+    const doc = parse(sanitizeCommentHtml('<a href="/a<b>c">l</a>'));
+    const href = doc.querySelector('a')?.getAttribute('href') ?? '';
+    expect(href).not.toMatch(/[<>]/);
+    expect(href).toBe('/a%3Cb%3Ec');
+  });
+});
