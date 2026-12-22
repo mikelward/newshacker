@@ -77,11 +77,9 @@ export function LibraryStoryList({
     isHotStory(story, now, hotThresholds) ? ('hot' as const) : null;
 
   const items = useQuery({
-    // Key on the full id list: rows are matched to `items.data`
-    // positionally (`items.data?.[idx]` ↔ `ids[idx]`), so any key
-    // signature weaker than the whole list (e.g. length+first+last)
-    // can collide across a mid-list change and render another story's
-    // title against the wrong id.
+    // Key on the full id list: any signature weaker than the whole list
+    // (e.g. length+first+last) can collide across a mid-list change and
+    // leave a new id without a fetch.
     queryKey: ['libraryStoryItems', queryKey, ids],
     queryFn: ({ signal }) => getItems(ids, signal),
     enabled: ids.length > 0,
@@ -103,15 +101,31 @@ export function LibraryStoryList({
   // after the library list rendered. That forces this synchronous cache
   // fallback to re-run without installing a disabled observer for every id.
   void cacheVersion;
+  // Removing one row (or syncing one in) changes the key, so `items` starts
+  // over with no data, and offline it settles with nulls. The rows still
+  // listed keep the copies earlier fetches of this view brought in.
+  // `keepPreviousData` wouldn't do: it lets go of them once a fetch settles.
+  const fresh = new Map<number, HNItem>();
+  for (const item of items.data ?? []) if (item) fresh.set(item.id, item);
+  const earlier = new Map<number, HNItem>();
+  if (ids.some((id) => !fresh.has(id))) {
+    const batches = queryClient.getQueriesData<(HNItem | null)[]>({
+      queryKey: ['libraryStoryItems', queryKey],
+    });
+    for (const [, batch] of batches) {
+      for (const item of batch ?? []) if (item) earlier.set(item.id, item);
+    }
+  }
   const stories = isRestoring
     ? (items.data ?? []).filter((it): it is HNItem => it != null)
     : ids
-        .map((id, idx) => {
-          const batchItem = items.data?.[idx] ?? null;
-          if (batchItem) return batchItem;
-          return queryClient.getQueryData<ItemRoot | null>(['itemRoot', id])
-            ?.item ?? null;
-        })
+        .map(
+          (id) =>
+            fresh.get(id) ??
+            queryClient.getQueryData<ItemRoot | null>(['itemRoot', id])?.item ??
+            earlier.get(id) ??
+            null,
+        )
         .filter((it): it is HNItem => it != null);
 
   // Library rows arrive through ['libraryStoryItems', ...], while the thread
