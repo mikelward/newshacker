@@ -111,9 +111,28 @@ export function mergeEntries(
   return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
-function maxAt(entries: SyncEntry[]): number {
+function noteServerEntries(
+  serverAt: Map<number, number>,
+  entries: SyncEntry[],
+): void {
+  for (const e of entries) {
+    if (e.at > (serverAt.get(e.id) ?? -1)) serverAt.set(e.id, e.at);
+  }
+}
+
+function emptyServerAt(): Record<ListName, Map<number, number>> {
+  return {
+    pinned: new Map(),
+    favorite: new Map(),
+    hidden: new Map(),
+    done: new Map(),
+  };
+}
+
+// The newest `at` in a list, for the debug panel.
+function maxServerAt(serverAt: Map<number, number>): number {
   let m = 0;
-  for (const e of entries) if (e.at > m) m = e.at;
+  for (const at of serverAt.values()) if (at > m) m = at;
   return m;
 }
 
@@ -122,10 +141,15 @@ function maxAt(entries: SyncEntry[]): number {
 // reason to instantiate this per-component.
 interface SyncRuntime {
   username: string;
-  lastPushed: Record<ListName, number>;
+  // The newest `at` the server is known to hold for each id, from pulls and
+  // successful POSTs. Per id rather than one high-water mark per list: `at`
+  // is wall-clock time from whichever device wrote the entry, so an entry
+  // from a device whose clock runs ahead would put a list-wide mark in this
+  // device's future, and everything done here until then would never be sent.
+  serverAt: Record<ListName, Map<number, number>>;
   // High-water mark for the avatar record. Advanced whenever we
   // successfully POST or observe a server value at that `at` — same
-  // idea as lastPushed for the lists, but for a single record.
+  // idea as serverAt for the lists, but for a single record.
   lastPushedAvatar: number;
   // Same idea for the per-user Hot-threshold overrides configured by
   // Hot customize panel on `/hot`.
@@ -310,21 +334,7 @@ function applyServerState(state: SyncState): void {
     const incoming = state[list] ?? [];
     const merged = mergeEntries(readLocal(list), incoming);
     writeLocal(list, merged);
-    // Advance the watermark only past entries the server is known to
-    // cover. Blindly bumping to the server's max `at` would classify
-    // every *local-only* entry older than that as "already pushed" —
-    // collectDelta would skip it forever, so e.g. pins made on this
-    // device before sign-in would never reach the server once another
-    // device had pushed anything newer.
-    if (!runtime) continue;
-    const incomingAt = new Map(incoming.map((e) => [e.id, e.at]));
-    let bump = maxAt(incoming);
-    for (const e of merged) {
-      const serverAt = incomingAt.get(e.id);
-      const coveredByServer = serverAt !== undefined && serverAt >= e.at;
-      if (!coveredByServer && e.at <= bump) bump = e.at - 1;
-    }
-    runtime.lastPushed[list] = Math.max(runtime.lastPushed[list], bump);
+    if (runtime) noteServerEntries(runtime.serverAt[list], incoming);
   }
   if (state.avatar) {
     // LWW on a single record: strictly-newer server `at` overwrites
@@ -380,19 +390,14 @@ function applyServerState(state: SyncState): void {
 
 function collectDelta(): SyncState {
   if (!runtime) return { pinned: [], favorite: [], hidden: [], done: [] };
+  const { serverAt } = runtime;
+  const unsent = (list: ListName) =>
+    readLocal(list).filter((e) => e.at > (serverAt[list].get(e.id) ?? -1));
   const delta: SyncState = {
-    pinned: readLocal('pinned').filter(
-      (e) => e.at > runtime!.lastPushed.pinned,
-    ),
-    favorite: readLocal('favorite').filter(
-      (e) => e.at > runtime!.lastPushed.favorite,
-    ),
-    hidden: readLocal('hidden').filter(
-      (e) => e.at > runtime!.lastPushed.hidden,
-    ),
-    done: readLocal('done').filter(
-      (e) => e.at > runtime!.lastPushed.done,
-    ),
+    pinned: unsent('pinned'),
+    favorite: unsent('favorite'),
+    hidden: unsent('hidden'),
+    done: unsent('done'),
   };
   const localPrefs = getStoredAvatarPrefs();
   const candidate = toSyncAvatar(localPrefs);
@@ -699,12 +704,6 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
     hidden: delta.hidden.length,
     done: delta.done.length,
   };
-  const deltaMax = {
-    pinned: maxAt(delta.pinned),
-    favorite: maxAt(delta.favorite),
-    hidden: maxAt(delta.hidden),
-    done: maxAt(delta.done),
-  };
   const deltaAvatarAt = delta.avatar ? delta.avatar.at : 0;
   const deltaHotAt = delta.hotThresholds ? delta.hotThresholds.at : 0;
   const startedAt = Date.now();
@@ -801,16 +800,16 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
     return;
   }
 
-  // Raise the high-water mark for everything we just successfully
-  // pushed, BEFORE applying the server response. If we bumped only
+  // Note everything we just successfully pushed as on the server,
+  // BEFORE applying the server response. If we bumped only
   // after applyServerState, a concurrent change event firing between
   // the two calls could trigger a schedulePush that re-sends the same
   // delta. Bumping first makes collectDelta correctly skip entries
   // that are already on the server.
-  rt.lastPushed.pinned = Math.max(rt.lastPushed.pinned, deltaMax.pinned);
-  rt.lastPushed.favorite = Math.max(rt.lastPushed.favorite, deltaMax.favorite);
-  rt.lastPushed.hidden = Math.max(rt.lastPushed.hidden, deltaMax.hidden);
-  rt.lastPushed.done = Math.max(rt.lastPushed.done, deltaMax.done);
+  noteServerEntries(rt.serverAt.pinned, delta.pinned);
+  noteServerEntries(rt.serverAt.favorite, delta.favorite);
+  noteServerEntries(rt.serverAt.hidden, delta.hidden);
+  noteServerEntries(rt.serverAt.done, delta.done);
   if (hasAvatarDelta) {
     rt.lastPushedAvatar = Math.max(rt.lastPushedAvatar, deltaAvatarAt);
   }
@@ -1020,7 +1019,7 @@ export async function startCloudSync(
 
   const rt: SyncRuntime = {
     username,
-    lastPushed: { pinned: 0, favorite: 0, hidden: 0, done: 0 },
+    serverAt: emptyServerAt(),
     lastPushedAvatar: 0,
     lastPushedHotThresholds: 0,
     pushTimer: null,
@@ -1119,7 +1118,12 @@ export function getCloudSyncDebug(): CloudSyncDebugSnapshot {
   return {
     running: true,
     username: runtime.username,
-    lastPushed: { ...runtime.lastPushed },
+    lastPushed: {
+      pinned: maxServerAt(runtime.serverAt.pinned),
+      favorite: maxServerAt(runtime.serverAt.favorite),
+      hidden: maxServerAt(runtime.serverAt.hidden),
+      done: maxServerAt(runtime.serverAt.done),
+    },
     lastPushedAvatar: runtime.lastPushedAvatar,
     lastPushedHotThresholds: runtime.lastPushedHotThresholds,
     pendingCount: {

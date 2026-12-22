@@ -315,6 +315,64 @@ describe('cloudSync lifecycle', () => {
     expect(body.pinned).toContainEqual({ id: 1, at: T.T1 });
   });
 
+  // A device whose clock runs ahead leaves entries in this one's future;
+  // they must not stop what is done here afterwards from being sent.
+  function fastClockServer(state: Partial<SyncState>) {
+    const posts: SyncState[] = [];
+    const fetchImpl = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          posts.push(JSON.parse(init.body as string) as SyncState);
+        }
+        return jsonResponse({ ...emptyState(), ...state });
+      },
+    ) as FetchMock;
+    return { posts, fetchImpl };
+  }
+  const AHEAD = 5 * 60_000;
+
+  it('pushes a new pin after pulling one from a device with a fast clock', async () => {
+    const { posts, fetchImpl } = fastClockServer({
+      pinned: [{ id: 1, at: Date.now() + AHEAD }],
+    });
+    await startCloudSync('alice', { fetchImpl, debounceMs: 0 });
+    await drain();
+    addPinnedId(2);
+    await drain();
+    expect(posts.map((p) => p.pinned.map((e) => e.id))).toEqual([[2]]);
+  });
+
+  it('pushes a new pin after unpinning one from a device with a fast clock', async () => {
+    const { posts, fetchImpl } = fastClockServer({
+      pinned: [{ id: 1, at: Date.now() + AHEAD }],
+    });
+    await startCloudSync('alice', { fetchImpl, debounceMs: 0 });
+    await drain();
+    removePinnedId(1);
+    await drain();
+    addPinnedId(2);
+    await drain();
+    expect(posts.map((p) => p.pinned.map((e) => e.id))).toEqual([[1], [2]]);
+  });
+
+  it('keeps and pushes settings saved over ones from a device with a fast clock', async () => {
+    const at = Date.now() + AHEAD;
+    const { posts, fetchImpl } = fastClockServer({
+      avatar: { source: 'github', githubUsername: 'old', at },
+      hotThresholds: { ...DEFAULT_HOT_THRESHOLDS, topScoreMin: 110, at },
+    });
+    await startCloudSync('alice', { fetchImpl, debounceMs: 0 });
+    await drain();
+    setStoredAvatarPrefs({ source: 'none' });
+    setStoredHotThresholds({ ...getStoredHotThresholds(), topScoreMin: 220 });
+    await drain();
+    expect(posts.at(-1)?.avatar?.source).toBe('none');
+    expect(posts.at(-1)?.hotThresholds?.topScoreMin).toBe(220);
+    await pullNow();
+    expect(getStoredAvatarPrefs().source).toBe('none');
+    expect(getStoredHotThresholds().topScoreMin).toBe(220);
+  });
+
   it('a push resolving across stop/start does not touch the new runtime', async () => {
     // Regression: push() used to dereference the module runtime after
     // the await — a sign-out (null) crashed it, and a different user's
@@ -340,7 +398,7 @@ describe('cloudSync lifecycle', () => {
     const fetchMock2 = queuedFetch([{ response: jsonResponse(emptyState()) }]);
     await startCloudSync('bob', { fetchImpl: fetchMock2, debounceMs: 0 });
     await drain();
-    expect(_getCloudSyncRuntimeForTests()!.lastPushed.pinned).toBe(0);
+    expect(getCloudSyncDebug().lastPushed.pinned).toBe(0);
 
     releasePost(
       jsonResponse({
@@ -352,7 +410,7 @@ describe('cloudSync lifecycle', () => {
     );
     await drain();
 
-    expect(_getCloudSyncRuntimeForTests()!.lastPushed.pinned).toBe(0);
+    expect(getCloudSyncDebug().lastPushed.pinned).toBe(0);
   });
 
   it('a pull resolving across stop/start is not applied to the new session', async () => {
