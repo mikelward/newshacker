@@ -6,6 +6,7 @@ import { Analytics } from '@vercel/analytics/react';
 import { AppHeader } from './components/AppHeader';
 import { AppUpdateWatcher } from './components/AppUpdateWatcher';
 import { StorageFailureWatcher } from './components/StorageFailureWatcher';
+import { SyncNotice } from './components/SyncNotice';
 import { ScrollToTop } from './components/ScrollToTop';
 import { PageTransition } from './components/PageTransition';
 import { FeedBarProvider } from './components/FeedBarContext';
@@ -132,6 +133,7 @@ export default function App() {
           <HnFavoritesSyncBridge />
           <ScrollToTop />
           <AppHeader />
+          <SyncNotice />
           {/* The fallback matches the pages' own loading convention
               (AdminPage / SearchPage / UserPage all render an aria-busy
               paragraph while their data loads), so a slow chunk fetch

@@ -112,6 +112,11 @@ export function CloudSyncDebugPanel({
     snapshot.pendingCount.favorite +
     snapshot.pendingCount.hidden +
     snapshot.pendingCount.done;
+  const pendingParts = [
+    pending > 0 ? formatCounts(snapshot.pendingCount) : null,
+    snapshot.pendingAvatar ? 'avatar' : null,
+    snapshot.pendingHotThresholds ? 'Hot rule' : null,
+  ].filter((part) => part !== null);
 
   return (
     <section className="cloud-sync-debug" data-testid="cloud-sync-debug">
@@ -132,9 +137,11 @@ export function CloudSyncDebugPanel({
         <div>
           <dt>Pending</dt>
           <dd>
-            {pending === 0
-              ? 'no unpushed changes'
-              : formatCounts(snapshot.pendingCount)}
+            {!snapshot.pendingKnown
+              ? 'unknown until you sign in'
+              : pendingParts.length === 0
+                ? 'no unpushed changes'
+                : pendingParts.join(', ')}
           </dd>
         </div>
         <div>

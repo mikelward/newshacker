@@ -499,6 +499,58 @@ describe('handleSyncRequest bearer-token auth (companion app)', () => {
     expect(store.map.has('bob')).toBe(false);
   });
 
+  it('answers 503, not 401, when the token store cannot be read', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await handleSyncRequest(bearerRequest('GET'), {
+      store: createTestStore(),
+      resolveToken: async () => {
+        throw new Error('boom');
+      },
+    });
+    expect(res.status).toBe(503);
+    errors.mockRestore();
+  });
+
+  it('tells the companion app whose account it is and when a browser last pushed', async () => {
+    const store = createTestStore();
+    const get = async () =>
+      (await (
+        await handleSyncRequest(bearerRequest('GET'), { store, resolveToken })
+      ).json()) as { account: { username: string; browserPushedAt?: number } };
+
+    // The app's own push doesn't count as newshacker sending something.
+    await handleSyncRequest(
+      bearerRequest('POST', { done: [{ id: 1, at: 1 }] }),
+      { store, resolveToken },
+    );
+    expect((await get()).account).toEqual({ username: 'alice' });
+
+    const before = Date.now();
+    const browser = await handleSyncRequest(
+      request('POST', { done: [{ id: 2, at: 2 }] }),
+      { store },
+    );
+    // Browsers have no use for it.
+    expect(await browser.json()).toEqual({
+      pinned: [],
+      favorite: [],
+      hidden: [],
+      done: [
+        { id: 1, at: 1 },
+        { id: 2, at: 2 },
+      ],
+    });
+    const pushedAt = (await get()).account.browserPushedAt!;
+    expect(pushedAt).toBeGreaterThanOrEqual(before);
+
+    // A later app push keeps it.
+    await handleSyncRequest(
+      bearerRequest('POST', { done: [{ id: 3, at: 3 }] }),
+      { store, resolveToken },
+    );
+    expect((await get()).account.browserPushedAt).toBe(pushedAt);
+  });
+
   it('bearer path is disabled when no resolver is configured', async () => {
     const store = createTestStore();
     const res = await handleSyncRequest(bearerRequest('GET'), {
@@ -562,16 +614,13 @@ describe('handleSyncRequest GET', () => {
     expect(bobBody.pinned).toEqual([{ id: 99, at: 9999 }]);
   });
 
-  it('fails open with empty state when the store throws', async () => {
+  it('answers 503, not empty lists, when the store throws', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     store.failGet = true;
     const res = await handleSyncRequest(request('GET'), { store });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({
-      pinned: [],
-      favorite: [],
-      hidden: [],
-      done: [],
-    });
+    expect(res.status).toBe(503);
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
   });
 });
 
@@ -599,7 +648,7 @@ describe('handleSyncRequest POST', () => {
       hidden: [{ id: 30, at: 3000 }],
       done: [{ id: 40, at: 4000 }],
     });
-    expect(store.map.get('alice')).toEqual(body);
+    expect(store.map.get('alice')).toMatchObject(body);
 
     const getRes = await handleSyncRequest(request('GET'), { store });
     expect(await getRes.json()).toEqual(body);

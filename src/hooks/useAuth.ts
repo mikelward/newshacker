@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import {
   defaultShouldDehydrateQuery,
   useQuery,
@@ -7,6 +7,16 @@ import {
 } from '@tanstack/react-query';
 import { trackedFetch } from '../lib/networkStatus';
 import { noteCloudSyncAuthChange } from '../lib/cloudSync';
+import {
+  SecurityChallengeError,
+  isSecurityChallengeResponse,
+} from '../lib/securityChallenge';
+import {
+  getSignInMemory,
+  recordSignIn,
+  setSignInMemory,
+  subscribeSignInElsewhere,
+} from '../lib/signInMemory';
 
 export interface AuthUser {
   username: string;
@@ -116,6 +126,7 @@ async function postLogin(username: string, password: string): Promise<AuthUser> 
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ username, password }),
   });
+  if (isSecurityChallengeResponse(res)) throw new SecurityChallengeError();
   if (res.status === 401) {
     throw new LoginError('Incorrect username or password.', 401);
   }
@@ -145,7 +156,22 @@ export function useAuth() {
   const client = useQueryClient();
   const query = useQuery({
     queryKey: ME_QUERY_KEY,
-    queryFn: ({ signal }) => fetchMe(signal),
+    queryFn: async ({ signal }) => {
+      const user = await fetchMe(signal);
+      // An aborted check lost to a login or logout that already recorded
+      // the newer answer.
+      if (signal.aborted) return user;
+      if (user) {
+        setSignInMemory('in');
+      } else if (
+        getSignInMemory() === null &&
+        client.getQueryData<AuthUser | null>(ME_QUERY_KEY)
+      ) {
+        // Signed in before this browser kept the record, and now isn't.
+        setSignInMemory('in');
+      }
+      return user;
+    },
     // A 30-day session cookie means the answer rarely changes within a
     // browsing session, so serve it fresh for an hour. But DO re-check in
     // the background when the tab regains focus or the device reconnects:
@@ -177,6 +203,7 @@ export function useAuth() {
       // this and clobber the just-signed-in user back to anonymous.
       await client.cancelQueries({ queryKey: ME_QUERY_KEY });
       client.setQueryData(ME_QUERY_KEY, user);
+      recordSignIn();
       // The cookie just changed identity. Cloud sync's boot-primed
       // `/api/sync` response was fetched with the *previous* one, so it
       // can't be attributed to this user — tell it to discard the prime
@@ -188,12 +215,16 @@ export function useAuth() {
   );
 
   const logout = useCallback(async (): Promise<void> => {
+    // First, so a sign-out check landing mid-request knows it was asked for.
+    setSignInMemory('out');
     await postLogout();
     // Same race, inverted: a background /api/me refetch in flight when the
     // user taps Log out could resolve to `{ username }` after we clear the
     // cache and resurrect the signed-in UI even though the cookie is gone.
     // Cancel it (aborts the fetch and drops its result) before writing null.
     await client.cancelQueries({ queryKey: ME_QUERY_KEY });
+    // Again: a check that finished during the logout request said "signed in".
+    setSignInMemory('out');
     client.setQueryData(ME_QUERY_KEY, null);
     // Same reason as login: the cookie is gone, so a primed response
     // fetched under it belongs to nobody who is signed in now.
@@ -205,10 +236,31 @@ export function useAuth() {
       user: query.data ?? null,
       isLoading: query.isLoading,
       isAuthenticated: !!query.data,
+      // The server said so, as opposed to not having been able to ask.
+      isSignedOut: query.isSuccess && !query.data,
       login,
       logout,
     }),
-    [query.data, query.isLoading, login, logout],
+    [query.data, query.isLoading, query.isSuccess, login, logout],
+  );
+}
+
+// Another tab signing in makes this tab's "signed out" answer wrong, and it
+// would otherwise count as fresh for an hour. Drop it, so nothing acts on it
+// while we ask again. Mount once.
+export function useRecheckAuthOnSignInElsewhere(): void {
+  const client = useQueryClient();
+  useEffect(
+    () =>
+      subscribeSignInElsewhere(() => {
+        if (client.getQueryData<AuthUser | null>(ME_QUERY_KEY)) {
+          // Signed in here too, but it may now be a different account.
+          void client.invalidateQueries({ queryKey: ME_QUERY_KEY });
+        } else {
+          void client.resetQueries({ queryKey: ME_QUERY_KEY });
+        }
+      }),
+    [client],
   );
 }
 

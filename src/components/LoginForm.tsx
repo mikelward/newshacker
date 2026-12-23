@@ -1,5 +1,10 @@
 import { useState, type FormEvent } from 'react';
 import { LoginError, useAuth } from '../hooks/useAuth';
+import {
+  isSecurityChallengeError,
+  reloadForSecurityChallenge,
+} from '../lib/securityChallenge';
+import { TooltipButton } from './TooltipButton';
 
 interface Props {
   // Called after the login POST resolves to a valid session. Hosts use
@@ -23,6 +28,8 @@ export function LoginForm({ onSuccess, classPrefix, autoFocusUsername }: Props) 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [blocked, setBlocked] = useState(false);
+
   const canSubmit =
     !submitting && username.trim().length > 0 && password.length > 0;
 
@@ -30,12 +37,16 @@ export function LoginForm({ onSuccess, classPrefix, autoFocusUsername }: Props) 
     e.preventDefault();
     if (!canSubmit) return;
     setError(null);
+    setBlocked(false);
     setSubmitting(true);
     try {
       await auth.login(username.trim(), password);
       onSuccess?.();
     } catch (err) {
-      if (err instanceof LoginError) {
+      if (isSecurityChallengeError(err)) {
+        setBlocked(true);
+        setError(err.message);
+      } else if (err instanceof LoginError) {
         setError(err.message);
       } else {
         setError(
@@ -90,6 +101,16 @@ export function LoginForm({ onSuccess, classPrefix, autoFocusUsername }: Props) 
         >
           {error}
         </p>
+      ) : null}
+      {blocked ? (
+        <TooltipButton
+          type="button"
+          tooltip="Reload"
+          className={`${classPrefix}__submit`}
+          onClick={() => void reloadForSecurityChallenge()}
+        >
+          Reload
+        </TooltipButton>
       ) : null}
       <button
         type="submit"
