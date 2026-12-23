@@ -563,6 +563,14 @@ diagnosing.
      the moment the network returns. A cached, pinned thread renders from
      the persisted cache regardless of auth state — reading offline never
      depends on `/api/me` answering.
+   - **An unexpected sign-out says so.** When the server answers `401` in a
+     browser that was signed in and never tapped **Log out**, a notice under
+     the header reads "You were signed out. Sync is off." with **Sign in** and
+     a dismiss button. It survives reloads until one of them is used. The
+     browser remembers only that it should be signed in, never as whom.
+   - **A security check on sign-in is named.** If the host's bot check answers
+     instead of `/api/login`, the form says so and offers **Reload** rather
+     than a generic failure.
    - `POST /api/logout` clears both cookies. Since the HN cookie lives on
      news.ycombinator.com, logging out of newshacker does not log you out
      of HN itself (by design).
@@ -739,7 +747,12 @@ diagnosing.
    Closing that window would need an atomic server-side merge (see
    `TODO.md` § "Atomic /api/sync merge"). Fails open: if the sync
    endpoint is down, `localStorage` keeps working exactly as today —
-   sync is purely additive.
+   sync is purely additive. A store outage answers `503`, never empty
+   lists, so a client can't mistake it for a successful sync. When the
+   host's bot check is what blocks sync, a notice under the header says
+   so and offers **Reload**. `/debug` counts waiting changes even while
+   signed out, or says it can't know if this browser has never completed
+   a sync.
    - **Opened/read history is out of scope for v1, and may stay that
      way.** The `newshacker:openedStoryIds` store grows fast (one
      entry per story tapped, unbounded in principle) and its
@@ -1141,12 +1154,14 @@ remain inline in it. Same simple-content-page shell as `/about` / `/help`
 - **Hot rule** — the same threshold editor (`HotRuleEditor`, shared with the
   `/hot` toolbar panel; both edit the one `newshacker:hotThresholds` record via
   `useHotThresholds`). See *Hot rule card*.
+- **Account** — who is signed in, and whether sync is working (last synced,
+  blocked, or failed); signed out, it says sync is off and links to sign-in.
 - **Connected apps** — issue an app token to a companion app (Readmo). **Only
   shown when signed in** (the token acts as your HN identity). See *Connecting a
   companion app*.
 - **More** — links to Help, About, and Debug.
 
-Everything on the page except *Connected apps* is per-device and stored in
+Everything on the page except *Account* and *Connected apps* is per-device and stored in
 `localStorage`; the appearance/reading/hot sections fetch nothing. *Connected
 apps* is the one server-backed section — it lists/mints/revokes tokens for the
 signed-in user via `/api/connect-token`, and is simply absent when logged out.
@@ -1229,15 +1244,17 @@ item id from the story and writes it into this user's `done` sync list.
   `Authorization: Bearer <token>` as an alternative to the cookie: it hashes the
   token and looks up the owner. A valid cookie still **wins** when both are
   present. No CORS/SameSite change was needed — the token travels on a
-  server-to-server request, not a browser cross-site fetch.
+  server-to-server request, not a browser cross-site fetch. A bearer caller
+  also gets `account: { username, browserPushedAt? }`: whose account the token
+  is for, and when a signed-in newshacker browser last pushed, so the app can
+  show both. That time is one extra number in the existing sync record.
 - **UI.** The *Connected apps* Settings section (`<ConnectedApps>`), shown only
   when signed in: a **Generate token** button reveals the new token once with a
   **Copy** action and a "you won't see it again" note, above a list of existing
   tokens each with **Revoke**. Buttons meet the 44px touch floor.
 - **Cost/reliability (rule 11):** reuses the existing Upstash Redis (a couple of
   small keys per user) — **$0**, no new infra or third-party call. New failure
-  mode: token store down → issuance returns 503 and the bearer branch falls
-  through to 401, i.e. the mirror no-ops; cookie sync and the whole read path
+  mode: token store down → issuance and the bearer branch both return 503, i.e. the mirror no-ops; cookie sync and the whole read path
   are unaffected. Revocation is immediate (deletes the hash lookup).
 - **TODO — consider B3 (OAuth-style linking).** Today's flow is **B2**: the user
   copy-pastes the token into Readmo. A future **B3** would replace the paste with

@@ -78,6 +78,10 @@ export interface SyncState {
   done: SyncEntry[];
   avatar?: SyncAvatar;
   hotThresholds?: SyncHotThresholds;
+  // Server-written: when a signed-in newshacker browser last pushed (as opposed
+  // to a companion app's bearer token). Reported only to companion apps, inside
+  // `account` (see respondWithState).
+  browserPushedAt?: number;
 }
 
 function emptyState(): SyncState {
@@ -297,6 +301,13 @@ function normalizeState(raw: unknown): SyncState {
   if (avatar) state.avatar = avatar;
   const hot = normalizeHotThresholds(obj.hotThresholds);
   if (hot) state.hotThresholds = hot;
+  if (
+    typeof obj.browserPushedAt === 'number' &&
+    Number.isFinite(obj.browserPushedAt) &&
+    obj.browserPushedAt > 0
+  ) {
+    state.browserPushedAt = obj.browserPushedAt;
+  }
   return state;
 }
 
@@ -445,27 +456,57 @@ function getDefaultResolver(): TokenResolver | null {
   return defaultResolver;
 }
 
+interface Caller {
+  username: string;
+  via: 'cookie' | 'token';
+}
+
 /** Identify the caller: the signed `hn_session` cookie first (browser path),
  * then a `Bearer <app-token>` (companion-app path). Cookie wins when both are
- * present, so a user's own browser session is never shadowed by a stale token. */
+ * present, so a user's own browser session is never shadowed by a stale token.
+ * `'unavailable'` means the token store couldn't be read, which says nothing
+ * about the token — a 401 there would tell the companion app to reconnect. */
 async function authenticate(
   request: Request,
   resolveToken: TokenResolver | null,
-): Promise<string | null> {
+): Promise<Caller | 'unavailable' | null> {
   const cookies = parseCookieHeader(request.headers.get('cookie'));
   const fromCookie = usernameFromSessionValue(
     verifiedSessionValue(cookies) ?? undefined,
   );
-  if (fromCookie) return fromCookie;
+  if (fromCookie) return { username: fromCookie, via: 'cookie' };
   const bearer = bearerToken(request);
   if (bearer && resolveToken) {
     try {
-      return await resolveToken(bearer);
-    } catch {
-      return null;
+      const username = await resolveToken(bearer);
+      return username ? { username, via: 'token' } : null;
+    } catch (err) {
+      logStoreFailure('token lookup', err);
+      return 'unavailable';
     }
   }
   return null;
+}
+
+// The error's name only: a store client's message can carry the URL it called.
+function logStoreFailure(op: string, err: unknown): void {
+  console.error(
+    `[${LOG_TAG}] ${op} failed: ${err instanceof Error ? err.name : 'unknown error'}`,
+  );
+}
+
+/** A companion app also learns whose account its token is for and when a
+ * newshacker browser last pushed, so it can show both. */
+function respondWithState(state: SyncState, caller: Caller): Response {
+  const { browserPushedAt, ...lists } = state;
+  if (caller.via === 'cookie') return json(lists);
+  return json({
+    ...lists,
+    account: {
+      username: caller.username,
+      ...(browserPushedAt ? { browserPushedAt } : {}),
+    },
+  });
 }
 
 export interface SyncDeps {
@@ -488,8 +529,12 @@ export async function handleSyncRequest(
 
   const resolveToken =
     deps.resolveToken === undefined ? getDefaultResolver() : deps.resolveToken;
-  const username = await authenticate(request, resolveToken);
-  if (!username) return json({ error: 'Not authenticated' }, 401);
+  const caller = await authenticate(request, resolveToken);
+  if (caller === 'unavailable') {
+    return json({ error: 'Sync store unavailable' }, 503);
+  }
+  if (!caller) return json({ error: 'Not authenticated' }, 401);
+  const { username } = caller;
 
   const store = deps.store === undefined ? getDefaultStore() : deps.store;
   if (!store) {
@@ -500,14 +545,14 @@ export async function handleSyncRequest(
     let state: SyncState;
     try {
       state = await store.get(username);
-    } catch {
-      // Fail-open: a store outage on GET returns empty lists so the
-      // client keeps its local state intact. The client won't advance
-      // its high-water mark, so pending writes will still be pushed
-      // whenever the store recovers.
-      return json(emptyState());
+    } catch (err) {
+      // Not an empty 200: "no lists" and "couldn't read the lists" look the
+      // same to the caller, who would report a successful sync. Clients keep
+      // their local state on any non-2xx.
+      logStoreFailure('read', err);
+      return json({ error: 'Sync store unavailable' }, 503);
     }
-    return json(state);
+    return respondWithState(state, caller);
   }
 
   // POST — parse + validate the body, merge, store, return.
@@ -538,7 +583,8 @@ export async function handleSyncRequest(
   let current: SyncState;
   try {
     current = await store.get(username);
-  } catch {
+  } catch (err) {
+    logStoreFailure('read', err);
     return json({ error: 'Sync store unavailable' }, 503);
   }
 
@@ -559,13 +605,18 @@ export async function handleSyncRequest(
   );
   if (mergedHot) merged.hotThresholds = mergedHot;
 
+  const browserPushedAt =
+    caller.via === 'cookie' ? Date.now() : current.browserPushedAt;
+  if (browserPushedAt) merged.browserPushedAt = browserPushedAt;
+
   try {
     await store.set(username, merged);
-  } catch {
+  } catch (err) {
+    logStoreFailure('write', err);
     return json({ error: 'Sync store unavailable' }, 503);
   }
 
-  return json(merged);
+  return respondWithState(merged, caller);
 }
 
 export async function GET(request: Request): Promise<Response> {
