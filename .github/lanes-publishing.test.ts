@@ -37,6 +37,19 @@ it("every checkout of this repository names the pull request's merge ref", () =>
   }
 });
 
-it('the required `lanes` job is never skipped', () => {
-  expect(jobs.get("lanes")).toMatch(/\n {4}if: always\(\)\n/);
+it('finalize publishes a verdict however the jobs it reports on ended', () => {
+  const finalize = jobs.get('finalize') ?? '';
+  expect(finalize).toMatch(/\n {4}if: \$\{\{ !cancelled\(\) && /);
+  expect(finalize).toMatch(/\n {10}mode: gate\n/);
+  const needs = finalize.match(/\n {4}needs: \[(.*)\]\n/)?.[1].split(', ') ?? [];
+  expect(needs.sort()).toEqual([...jobs.keys()].filter((name) => name !== 'finalize').sort());
+  // The heavy jobs' results reach the verdict; one left out could fail unseen.
+  for (const name of needs.filter((n) => n !== 'init' && n !== 'classify')) {
+    expect(finalize).toContain(`${name}=\${{ needs.${name}.result }}`);
+  }
+});
+
+it("a pull request starts one run, from main's copy of this file", () => {
+  expect(workflow).toMatch(/^ {2}pull_request_target:$/m);
+  expect(workflow).not.toMatch(/^ {2}pull_request:/m);
 });
