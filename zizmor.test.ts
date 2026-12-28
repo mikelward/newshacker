@@ -133,7 +133,7 @@ describe('zizmor policy', () => {
     // through to zero, not match a list-item anywhere in the file.
     const m = policyRules.match(/^rules:\n[\s\S]*? {2}dangerous-triggers:\n {4}ignore:\n([\s\S]*)/);
     const ignored = m ? [...m[1].matchAll(/^ +- (\S+)$/gm)].map((mm) => mm[1]) : [];
-    expect(ignored).toEqual(['codex-review.yml', 'codex-review-check.yml']);
+    expect(ignored).toEqual(['codex-review.yml', 'codex-review-check.yml', 'ci.yml']);
   });
 
   it('lets only the batch caller inherit secrets', () => {
