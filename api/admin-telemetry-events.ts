@@ -6,11 +6,9 @@
 // preview anon bucket as separate arrays so the `/admin` view can
 // tag each event with its source when plotting.
 //
-// This endpoint *does* HN-round-trip the cookie (unlike the POST
-// sibling) because it returns operator data — the threat model is
-// the same as `/api/admin`. Without the round-trip, anyone could
-// set `hn_session=mikelward&anything` in devtools and read the
-// telemetry buffer. Per AGENTS.md rule 13.
+// This endpoint HN-round-trips the cookie (the POST sibling checks
+// the session signature instead) because it returns operator data —
+// the threat model is the same as `/api/admin`. Per AGENTS.md rule 13.
 //
 // Per AGENTS.md *Vercel api/ gotchas*, the cookie + HN-verify
 // helpers are copy-pasted from `api/admin.ts` rather than
@@ -177,19 +175,25 @@ interface RawEvent {
 }
 
 function tryParseEvent(raw: unknown): RawEvent | null {
-  if (typeof raw !== 'string') return null;
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
     const p = parsed as Record<string, unknown>;
     if (p.action !== 'pin' && p.action !== 'hide') return null;
-    if (typeof p.id !== 'number') return null;
-    if (typeof p.score !== 'number') return null;
-    if (typeof p.time !== 'number') return null;
+    if (typeof p.id !== 'number' || !Number.isFinite(p.id)) return null;
+    if (typeof p.score !== 'number' || !Number.isFinite(p.score)) return null;
+    if (typeof p.time !== 'number' || !Number.isFinite(p.time)) return null;
     if (typeof p.isHot !== 'boolean') return null;
     if (typeof p.sourceFeed !== 'string') return null;
-    if (typeof p.eventTime !== 'number') return null;
-    if (p.descendants !== undefined && typeof p.descendants !== 'number') {
+    if (typeof p.eventTime !== 'number' || !Number.isFinite(p.eventTime)) {
+      return null;
+    }
+    if (
+      p.descendants !== undefined &&
+      (typeof p.descendants !== 'number' || !Number.isFinite(p.descendants))
+    ) {
       return null;
     }
     if (p.type !== undefined && typeof p.type !== 'string') return null;

@@ -1,5 +1,6 @@
 import { useId } from 'react';
 import { Link } from 'react-router';
+import { AccountStatus } from '../components/AccountStatus';
 import { ConnectedApps } from '../components/ConnectedApps';
 import { HotRuleEditor } from '../components/ListToolbar';
 import { ChromeIcon, ThemeIcon } from '../components/appearanceIcons';
@@ -38,6 +39,8 @@ export function SettingsPage() {
         Every setting is per-device and stored in your browser. The appearance
         controls are also in the menu (☰) for quick access.
       </p>
+
+      <AccountStatus />
 
       <section className="settings-page__section">
         <h2 className="settings-page__heading">Appearance</h2>

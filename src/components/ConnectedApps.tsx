@@ -18,11 +18,20 @@ function formatDate(ms: number): string {
  */
 export function ConnectedApps() {
   const { user } = useAuth();
-  const { tokens, create, revoke } = useConnectTokens(user?.username ?? null);
+  const username = user?.username ?? null;
+  const { tokens, create, revoke } = useConnectTokens(username);
+  const [lastUsername, setLastUsername] = useState<string | null>(username);
   const [justCreated, setJustCreated] = useState<CreatedToken | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  if (username !== lastUsername) {
+    setLastUsername(username);
+    setJustCreated(null);
+    setCopied(false);
+    setError(null);
+  }
 
   // A token is the signed-in HN identity — nothing to offer a logged-out visitor.
   if (!user) return null;

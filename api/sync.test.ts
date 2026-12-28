@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { signSessionValue } from './login';
 import {
   handleSyncRequest,
   mergeAvatar,
@@ -23,9 +24,23 @@ const DEFAULT_HOT: SyncHotThresholds = {
   at: 1000,
 };
 
-const COOKIE = 'hn_session=alice%26hash';
-const UNAUTH_COOKIE = 'hn_session=a'; // too short → rejected
-const OTHER_USER_COOKIE = 'hn_session=bob%26hash';
+
+// Session cookies as /api/login issues them: the raw HN value plus its
+// HMAC signature under SESSION_SECRET (stubbed per test below).
+const TEST_SESSION_SECRET = 'test-session-secret';
+function sessionCookie(value: string, secret = TEST_SESSION_SECRET): string {
+  return `hn_session=${encodeURIComponent(value)}; hn_session_sig=${signSessionValue(value, secret)}`;
+}
+const COOKIE = sessionCookie('alice&hash');
+const UNAUTH_COOKIE = sessionCookie('a'); // too short → rejected
+const OTHER_USER_COOKIE = sessionCookie('bob&hash');
+
+beforeEach(() => {
+  vi.stubEnv('SESSION_SECRET', TEST_SESSION_SECRET);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function request(
   method: 'GET' | 'POST' | 'PUT',
@@ -336,6 +351,67 @@ describe('handleSyncRequest auth', () => {
     expect(res.status).toBe(401);
   });
 
+  it('returns 401 for a hand-made cookie naming another user', async () => {
+    const store = createTestStore();
+    await store.set('alice', {
+      pinned: [{ id: 1, at: 1 }],
+      favorite: [],
+      hidden: [],
+      done: [],
+    });
+    const forged = await handleSyncRequest(
+      request('GET', undefined, 'hn_session=alice%26x'),
+      { store, resolveToken: null },
+    );
+    expect(forged.status).toBe(401);
+    const forgedWrite = await handleSyncRequest(
+      request('POST', { pinned: [{ id: 2, at: 2 }] }, 'hn_session=alice%26x'),
+      { store, resolveToken: null },
+    );
+    expect(forgedWrite.status).toBe(401);
+    expect((await store.get('alice')).pinned).toEqual([{ id: 1, at: 1 }]);
+  });
+
+  it('returns 401 when the signature belongs to a different cookie value', async () => {
+    const store = createTestStore();
+    // Bob's genuine signature pasted next to a cookie naming alice.
+    const bobSig = signSessionValue('bob&hash', TEST_SESSION_SECRET);
+    const res = await handleSyncRequest(
+      request('GET', undefined, `hn_session=alice%26hash; hn_session_sig=${bobSig}`),
+      { store, resolveToken: null },
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 401 for a cookie signed with another key', async () => {
+    const store = createTestStore();
+    const res = await handleSyncRequest(
+      request('GET', undefined, sessionCookie('alice&hash', 'some-other-key')),
+      { store, resolveToken: null },
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 401 for a signed cookie in production when SESSION_SECRET is unset', async () => {
+    const store = createTestStore();
+    vi.stubEnv('SESSION_SECRET', '');
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('VERCEL_ENV', 'production');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await handleSyncRequest(
+        request('GET', undefined, sessionCookie('alice&hash')),
+        { store, resolveToken: null },
+      );
+      expect(res.status).toBe(401);
+      expect(errors).toHaveBeenCalledWith(
+        expect.stringContaining('SESSION_SECRET is not set'),
+      );
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it('returns 405 for unsupported methods', async () => {
     const store = createTestStore();
     const res = await handleSyncRequest(request('PUT'), { store });
@@ -423,6 +499,58 @@ describe('handleSyncRequest bearer-token auth (companion app)', () => {
     expect(store.map.has('bob')).toBe(false);
   });
 
+  it('answers 503, not 401, when the token store cannot be read', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await handleSyncRequest(bearerRequest('GET'), {
+      store: createTestStore(),
+      resolveToken: async () => {
+        throw new Error('boom');
+      },
+    });
+    expect(res.status).toBe(503);
+    errors.mockRestore();
+  });
+
+  it('tells the companion app whose account it is and when a browser last pushed', async () => {
+    const store = createTestStore();
+    const get = async () =>
+      (await (
+        await handleSyncRequest(bearerRequest('GET'), { store, resolveToken })
+      ).json()) as { account: { username: string; browserPushedAt?: number } };
+
+    // The app's own push doesn't count as newshacker sending something.
+    await handleSyncRequest(
+      bearerRequest('POST', { done: [{ id: 1, at: 1 }] }),
+      { store, resolveToken },
+    );
+    expect((await get()).account).toEqual({ username: 'alice' });
+
+    const before = Date.now();
+    const browser = await handleSyncRequest(
+      request('POST', { done: [{ id: 2, at: 2 }] }),
+      { store },
+    );
+    // Browsers have no use for it.
+    expect(await browser.json()).toEqual({
+      pinned: [],
+      favorite: [],
+      hidden: [],
+      done: [
+        { id: 1, at: 1 },
+        { id: 2, at: 2 },
+      ],
+    });
+    const pushedAt = (await get()).account.browserPushedAt!;
+    expect(pushedAt).toBeGreaterThanOrEqual(before);
+
+    // A later app push keeps it.
+    await handleSyncRequest(
+      bearerRequest('POST', { done: [{ id: 3, at: 3 }] }),
+      { store, resolveToken },
+    );
+    expect((await get()).account.browserPushedAt).toBe(pushedAt);
+  });
+
   it('bearer path is disabled when no resolver is configured', async () => {
     const store = createTestStore();
     const res = await handleSyncRequest(bearerRequest('GET'), {
@@ -486,16 +614,13 @@ describe('handleSyncRequest GET', () => {
     expect(bobBody.pinned).toEqual([{ id: 99, at: 9999 }]);
   });
 
-  it('fails open with empty state when the store throws', async () => {
+  it('answers 503, not empty lists, when the store throws', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     store.failGet = true;
     const res = await handleSyncRequest(request('GET'), { store });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({
-      pinned: [],
-      favorite: [],
-      hidden: [],
-      done: [],
-    });
+    expect(res.status).toBe(503);
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
   });
 });
 
@@ -523,7 +648,7 @@ describe('handleSyncRequest POST', () => {
       hidden: [{ id: 30, at: 3000 }],
       done: [{ id: 40, at: 4000 }],
     });
-    expect(store.map.get('alice')).toEqual(body);
+    expect(store.map.get('alice')).toMatchObject(body);
 
     const getRes = await handleSyncRequest(request('GET'), { store });
     expect(await getRes.json()).toEqual(body);

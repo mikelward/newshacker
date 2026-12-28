@@ -154,7 +154,11 @@ export function setStoredHotThresholds(
   // beat an older server record on its next push. Callers that want to
   // preserve an incoming `at` (e.g. the sync layer applying a server
   // pull) use `replaceHotThresholds` instead.
-  const clean: HotThresholds = { ...sanitize(prefs), at: now };
+  // One tick past the record being replaced, as in entryStore's
+  // `stampPast`: a record synced from a device whose clock runs ahead
+  // would otherwise beat this save and undo it.
+  const at = Math.max(now, (getStoredHotThresholds().at ?? 0) + 1);
+  const clean: HotThresholds = { ...sanitize(prefs), at };
   try {
     window.localStorage.setItem(
       HOT_THRESHOLDS_STORAGE_KEY,

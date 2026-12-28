@@ -87,6 +87,17 @@ function isSafeHref(href: string): boolean {
   return ALLOWED_HREF_SCHEMES.has(scheme.toLowerCase());
 }
 
+// The paragraph and quote passes below run on the serialized string, so
+// every `<` / `>` in it must be real markup. Engines that predate the HTML
+// spec's attribute-escaping change serialize them raw inside attribute
+// values, and a quote strip cutting at an href's literal `</p>` would turn
+// the rest of the href into live elements. Percent-encoding them is what the
+// URL parser does to both characters anyway, so the link still goes to the
+// same place.
+function encodeAngleBrackets(href: string): string {
+  return href.replace(/</g, '%3C').replace(/>/g, '%3E');
+}
+
 const ELEMENT_NODE = 1; // Node.ELEMENT_NODE, without touching the global
 const TEXT_NODE = 3; // Node.TEXT_NODE
 
@@ -114,10 +125,10 @@ function copySanitized(from: Node, into: Element, doc: Document): void {
       const internal = rewriteHnHref(href ?? undefined);
       if (internal) {
         // In-app destination: SPA navigation, no new tab, no rel.
-        fresh.setAttribute('href', internal);
+        fresh.setAttribute('href', encodeAngleBrackets(internal));
       } else {
         if (href !== null && isSafeHref(href)) {
-          fresh.setAttribute('href', href);
+          fresh.setAttribute('href', encodeAngleBrackets(href));
         }
         fresh.setAttribute('rel', 'noopener noreferrer nofollow');
         fresh.setAttribute('target', '_blank');

@@ -1,15 +1,15 @@
 // GET  /api/sync — returns the current user's synced pinned / favorite /
-// hidden / done lists from Redis. 401 if the hn_session cookie is missing.
+// hidden / done lists from Redis. 401 without a signed-in session.
 // POST /api/sync — accepts a delta `{ pinned?, favorite?, hidden?, done? }`
 // where each list is `Array<{ id, at, deleted? }>`. Merges per-id
 // last-write-wins into the per-user Redis entry and returns the merged
 // state so the client can re-align in one round trip.
 //
-// Identity is the HN username parsed from the hn_session cookie (the
-// same scheme as api/me.ts). We intentionally don't re-validate the
-// cookie against news.ycombinator.com — the cookie's presence is taken
-// as proof of intent, same as /api/me.
+// Identity is the HN username parsed from the hn_session cookie, trusted
+// only when the cookie carries the signature /api/login issued with it
+// (the same check as api/me.ts), or the owner of a bearer app token.
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Redis } from '@upstash/redis';
 
 const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME ?? 'hn_session';
@@ -78,6 +78,10 @@ export interface SyncState {
   done: SyncEntry[];
   avatar?: SyncAvatar;
   hotThresholds?: SyncHotThresholds;
+  // Server-written: when a signed-in newshacker browser last pushed (as opposed
+  // to a companion app's bearer token). Reported only to companion apps, inside
+  // `account` (see respondWithState).
+  browserPushedAt?: number;
 }
 
 function emptyState(): SyncState {
@@ -115,6 +119,66 @@ function usernameFromSessionValue(value: string | undefined): string | null {
   const amp = value.indexOf('&');
   const candidate = amp === -1 ? value : value.slice(0, amp);
   return HN_USERNAME_RE.test(candidate) ? candidate : null;
+}
+
+const LOG_TAG = 'api/sync';
+
+// --- Signed session cookie -------------------------------------------------
+// /api/login issues `hn_session` (the raw HN cookie value, which the HN-proxy
+// endpoints forward to news.ycombinator.com unchanged) alongside
+// `hn_session_sig`, an HMAC-SHA256 of that value keyed by SESSION_SECRET.
+// Anyone can type a cookie into devtools, but only the server can produce a
+// matching signature, so a session is trusted only when the two agree.
+// Unsigned or mis-signed cookies read as signed out.
+//
+// Duplicated in api/login.ts, api/me.ts, api/sync.ts, api/connect-token.ts and
+// api/admin-telemetry-action.ts (Vercel drops cross-file api/ imports; see
+// api/imports.test.ts). Keep the copies in sync.
+const SESSION_SIG_COOKIE_NAME = `${SESSION_COOKIE_NAME}_sig`;
+const SESSION_SIG_CONTEXT = 'newshacker-session-v1:';
+// Used only when SESSION_SECRET is unset in local dev / tests (the same modes
+// isOpenCronAccessAllowed in api/warm-summaries.ts treats as dev), so login
+// works out of the box there. Never used in production or preview.
+const DEV_SESSION_SECRET = 'newshacker-dev-only-session-secret';
+
+function isDevSessionSecretAllowed(): boolean {
+  return (
+    process.env.NODE_ENV === 'development' ||
+    process.env.NODE_ENV === 'test' ||
+    process.env.VERCEL_ENV === 'development'
+  );
+}
+
+// The signing key, or null when none is configured in a deployed
+// environment — in which case every cookie-based session fails closed.
+function sessionSecret(): string | null {
+  const secret = process.env.SESSION_SECRET;
+  if (secret) return secret;
+  if (isDevSessionSecretAllowed()) return DEV_SESSION_SECRET;
+  console.error(
+    `[${LOG_TAG}] SESSION_SECRET is not set; treating every session cookie as signed out`,
+  );
+  return null;
+}
+
+function signSessionValue(value: string, secret: string): string {
+  return createHmac('sha256', secret)
+    .update(SESSION_SIG_CONTEXT + value)
+    .digest('hex');
+}
+
+// The `hn_session` value when its signature checks out, else null.
+// Constant-time compare so the signature can't be guessed byte by byte.
+function verifiedSessionValue(cookies: Record<string, string>): string | null {
+  const value = cookies[SESSION_COOKIE_NAME];
+  const sig = cookies[SESSION_SIG_COOKIE_NAME];
+  if (!value || !sig) return null;
+  const secret = sessionSecret();
+  if (!secret) return null;
+  const expected = Buffer.from(signSessionValue(value, secret), 'utf8');
+  const given = Buffer.from(sig, 'utf8');
+  if (given.length !== expected.length) return null;
+  return timingSafeEqual(given, expected) ? value : null;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -237,6 +301,13 @@ function normalizeState(raw: unknown): SyncState {
   if (avatar) state.avatar = avatar;
   const hot = normalizeHotThresholds(obj.hotThresholds);
   if (hot) state.hotThresholds = hot;
+  if (
+    typeof obj.browserPushedAt === 'number' &&
+    Number.isFinite(obj.browserPushedAt) &&
+    obj.browserPushedAt > 0
+  ) {
+    state.browserPushedAt = obj.browserPushedAt;
+  }
   return state;
 }
 
@@ -375,7 +446,8 @@ function createDefaultResolver(): TokenResolver | null {
   return async (rawToken) => {
     const hash = await sha256Hex(rawToken);
     const u = await redis.get<unknown>(`${APP_TOKEN_KEY_PREFIX}${hash}`);
-    return typeof u === 'string' && HN_USERNAME_RE.test(u) ? u : null;
+    const str = typeof u === 'number' ? String(u) : u;
+    return typeof str === 'string' && HN_USERNAME_RE.test(str) ? str : null;
   };
 }
 
@@ -384,25 +456,57 @@ function getDefaultResolver(): TokenResolver | null {
   return defaultResolver;
 }
 
-/** Identify the caller: the `hn_session` cookie first (browser path, unchanged),
+interface Caller {
+  username: string;
+  via: 'cookie' | 'token';
+}
+
+/** Identify the caller: the signed `hn_session` cookie first (browser path),
  * then a `Bearer <app-token>` (companion-app path). Cookie wins when both are
- * present, so a user's own browser session is never shadowed by a stale token. */
+ * present, so a user's own browser session is never shadowed by a stale token.
+ * `'unavailable'` means the token store couldn't be read, which says nothing
+ * about the token — a 401 there would tell the companion app to reconnect. */
 async function authenticate(
   request: Request,
   resolveToken: TokenResolver | null,
-): Promise<string | null> {
+): Promise<Caller | 'unavailable' | null> {
   const cookies = parseCookieHeader(request.headers.get('cookie'));
-  const fromCookie = usernameFromSessionValue(cookies[SESSION_COOKIE_NAME]);
-  if (fromCookie) return fromCookie;
+  const fromCookie = usernameFromSessionValue(
+    verifiedSessionValue(cookies) ?? undefined,
+  );
+  if (fromCookie) return { username: fromCookie, via: 'cookie' };
   const bearer = bearerToken(request);
   if (bearer && resolveToken) {
     try {
-      return await resolveToken(bearer);
-    } catch {
-      return null;
+      const username = await resolveToken(bearer);
+      return username ? { username, via: 'token' } : null;
+    } catch (err) {
+      logStoreFailure('token lookup', err);
+      return 'unavailable';
     }
   }
   return null;
+}
+
+// The error's name only: a store client's message can carry the URL it called.
+function logStoreFailure(op: string, err: unknown): void {
+  console.error(
+    `[${LOG_TAG}] ${op} failed: ${err instanceof Error ? err.name : 'unknown error'}`,
+  );
+}
+
+/** A companion app also learns whose account its token is for and when a
+ * newshacker browser last pushed, so it can show both. */
+function respondWithState(state: SyncState, caller: Caller): Response {
+  const { browserPushedAt, ...lists } = state;
+  if (caller.via === 'cookie') return json(lists);
+  return json({
+    ...lists,
+    account: {
+      username: caller.username,
+      ...(browserPushedAt ? { browserPushedAt } : {}),
+    },
+  });
 }
 
 export interface SyncDeps {
@@ -425,8 +529,12 @@ export async function handleSyncRequest(
 
   const resolveToken =
     deps.resolveToken === undefined ? getDefaultResolver() : deps.resolveToken;
-  const username = await authenticate(request, resolveToken);
-  if (!username) return json({ error: 'Not authenticated' }, 401);
+  const caller = await authenticate(request, resolveToken);
+  if (caller === 'unavailable') {
+    return json({ error: 'Sync store unavailable' }, 503);
+  }
+  if (!caller) return json({ error: 'Not authenticated' }, 401);
+  const { username } = caller;
 
   const store = deps.store === undefined ? getDefaultStore() : deps.store;
   if (!store) {
@@ -437,14 +545,14 @@ export async function handleSyncRequest(
     let state: SyncState;
     try {
       state = await store.get(username);
-    } catch {
-      // Fail-open: a store outage on GET returns empty lists so the
-      // client keeps its local state intact. The client won't advance
-      // its high-water mark, so pending writes will still be pushed
-      // whenever the store recovers.
-      return json(emptyState());
+    } catch (err) {
+      // Not an empty 200: "no lists" and "couldn't read the lists" look the
+      // same to the caller, who would report a successful sync. Clients keep
+      // their local state on any non-2xx.
+      logStoreFailure('read', err);
+      return json({ error: 'Sync store unavailable' }, 503);
     }
-    return json(state);
+    return respondWithState(state, caller);
   }
 
   // POST — parse + validate the body, merge, store, return.
@@ -475,7 +583,8 @@ export async function handleSyncRequest(
   let current: SyncState;
   try {
     current = await store.get(username);
-  } catch {
+  } catch (err) {
+    logStoreFailure('read', err);
     return json({ error: 'Sync store unavailable' }, 503);
   }
 
@@ -496,13 +605,18 @@ export async function handleSyncRequest(
   );
   if (mergedHot) merged.hotThresholds = mergedHot;
 
+  const browserPushedAt =
+    caller.via === 'cookie' ? Date.now() : current.browserPushedAt;
+  if (browserPushedAt) merged.browserPushedAt = browserPushedAt;
+
   try {
     await store.set(username, merged);
-  } catch {
+  } catch (err) {
+    logStoreFailure('write', err);
     return json({ error: 'Sync store unavailable' }, 503);
   }
 
-  return json(merged);
+  return respondWithState(merged, caller);
 }
 
 export async function GET(request: Request): Promise<Response> {

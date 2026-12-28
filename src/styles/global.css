@@ -277,6 +277,52 @@ a {
   }
 }
 
+/* Screen transitions (PageTransition): the new screen slides in an
+   eighth of the width while fading in, 250 ms — the Android apps'
+   transition. The old one stays put and fades out, since screens have no
+   background of their own to cover it. The header stays still. */
+::view-transition-group(.nh-page-enter),
+::view-transition-group(.nh-page-exit) {
+  animation-duration: 250ms;
+}
+
+::view-transition-group(nh-header) {
+  z-index: 1;
+}
+
+::view-transition-old(.nh-page-exit) {
+  animation: nh-page-exit 250ms linear both;
+}
+
+::view-transition-new(.nh-page-enter) {
+  animation: nh-page-enter 250ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+/* Back and forward through history: no slide, so the old screen goes
+   at once (the browser may draw its own back-swipe animation). */
+html[data-nh-page-nav='history']::view-transition-group(*),
+html[data-nh-page-nav='history']::view-transition-old(*),
+html[data-nh-page-nav='history']::view-transition-new(*) {
+  animation: none;
+}
+
+html[data-nh-page-nav='history']::view-transition-old(*) {
+  display: none;
+}
+
+@keyframes nh-page-exit {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes nh-page-enter {
+  from {
+    opacity: 0;
+    transform: translateX(12.5%);
+  }
+}
+
 .page-message {
   padding: 16px;
 }
@@ -345,6 +391,11 @@ a {
   *::before,
   *::after {
     transition: none !important;
+    animation: none !important;
+  }
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
     animation: none !important;
   }
 }

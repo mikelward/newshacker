@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import {
@@ -1298,6 +1298,76 @@ describe('<Thread>', () => {
     expect(
       screen.getByRole('button', { name: /retry/i }),
     ).toBeInTheDocument();
+  });
+
+  it('shows Reload instead of Retry in both summary cards on a security challenge', async () => {
+    const { SECURITY_CHALLENGE_MESSAGE } = await import(
+      '../lib/securityChallenge'
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/v0/item/812.json')) {
+          return new Response(
+            JSON.stringify(
+              makeStory(812, {
+                title: 'Challenged story',
+                url: 'https://example.com/812',
+                descendants: 5,
+                kids: [81201],
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (
+          url.startsWith('/api/summary?') ||
+          url.startsWith('/api/comments-summary?')
+        ) {
+          return new Response('<html>Vercel Security Checkpoint</html>', {
+            status: 429,
+            headers: {
+              'content-type': 'text/html; charset=utf-8',
+              'x-vercel-mitigated': 'challenge',
+            },
+          });
+        }
+        if (url.startsWith('/api/items?')) {
+          return new Response(JSON.stringify([null]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(null), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    renderWithProviders(<Thread id={812} />);
+
+    const articleCard = await screen.findByTestId('thread-summary-card');
+    const commentsCard = await screen.findByTestId(
+      'thread-comments-summary-card',
+    );
+    await waitFor(() => {
+      expect(articleCard).toHaveTextContent(SECURITY_CHALLENGE_MESSAGE);
+      expect(commentsCard).toHaveTextContent(SECURITY_CHALLENGE_MESSAGE);
+    });
+    expect(
+      within(articleCard).getByRole('button', { name: 'Reload' }),
+    ).toBeInTheDocument();
+    expect(
+      within(articleCard).queryByRole('button', { name: /retry/i }),
+    ).toBeNull();
+    expect(
+      within(commentsCard).getByRole('button', { name: 'Reload' }),
+    ).toBeInTheDocument();
+    expect(
+      within(commentsCard).queryByRole('button', { name: /retry/i }),
+    ).toBeNull();
   });
 
   it('shows a timeout-specific message when the source site did not respond', async () => {

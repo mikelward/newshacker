@@ -10,6 +10,7 @@
 // source of truth for the UI; /api/sync is purely additive.
 
 import { trackedFetch, subscribeOnline } from './networkStatus';
+import { isSecurityChallengeResponse } from './securityChallenge';
 import {
   PINNED_STORIES_CHANGE_EVENT,
   getAllPinnedEntries,
@@ -97,6 +98,7 @@ export interface SyncState {
 }
 
 type ListName = 'pinned' | 'favorite' | 'hidden' | 'done';
+const LIST_NAMES: readonly ListName[] = ['pinned', 'favorite', 'hidden', 'done'];
 
 export function mergeEntries(
   current: SyncEntry[],
@@ -111,9 +113,28 @@ export function mergeEntries(
   return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
-function maxAt(entries: SyncEntry[]): number {
+function noteServerEntries(
+  serverAt: Map<number, number>,
+  entries: SyncEntry[],
+): void {
+  for (const e of entries) {
+    if (e.at > (serverAt.get(e.id) ?? -1)) serverAt.set(e.id, e.at);
+  }
+}
+
+function emptyServerAt(): Record<ListName, Map<number, number>> {
+  return {
+    pinned: new Map(),
+    favorite: new Map(),
+    hidden: new Map(),
+    done: new Map(),
+  };
+}
+
+// The newest `at` in a list, for the debug panel.
+function maxServerAt(serverAt: Map<number, number>): number {
   let m = 0;
-  for (const e of entries) if (e.at > m) m = e.at;
+  for (const at of serverAt.values()) if (at > m) m = at;
   return m;
 }
 
@@ -122,10 +143,15 @@ function maxAt(entries: SyncEntry[]): number {
 // reason to instantiate this per-component.
 interface SyncRuntime {
   username: string;
-  lastPushed: Record<ListName, number>;
+  // The newest `at` the server is known to hold for each id, from pulls and
+  // successful POSTs. Per id rather than one high-water mark per list: `at`
+  // is wall-clock time from whichever device wrote the entry, so an entry
+  // from a device whose clock runs ahead would put a list-wide mark in this
+  // device's future, and everything done here until then would never be sent.
+  serverAt: Record<ListName, Map<number, number>>;
   // High-water mark for the avatar record. Advanced whenever we
   // successfully POST or observe a server value at that `at` — same
-  // idea as lastPushed for the lists, but for a single record.
+  // idea as serverAt for the lists, but for a single record.
   lastPushedAvatar: number;
   // Same idea for the per-user Hot-threshold overrides configured by
   // Hot customize panel on `/hot`.
@@ -141,6 +167,10 @@ interface SyncRuntime {
   // Timestamp of the most recent pull attempt (any outcome). Used to
   // gate visibility-change pulls.
   lastPullAttemptAt: number;
+  // Health belongs to the session that made the request, so an answer that
+  // arrives after an account switch can't describe the next session.
+  latestRequest: LastRequest | null;
+  lastOkAt: number;
 }
 
 let runtime: SyncRuntime | null = null;
@@ -155,6 +185,9 @@ export interface CloudSyncDebugSnapshot {
   lastPushedAvatar: number;
   lastPushedHotThresholds: number;
   pendingCount: Record<ListName, number>;
+  // False when nothing is running and this browser has no record of a
+  // completed sync, so the pending fields can't be known.
+  pendingKnown: boolean;
   pendingAvatar: boolean;
   pendingHotThresholds: boolean;
   push: { inFlight: boolean; queued: boolean; timerPending: boolean };
@@ -201,6 +234,22 @@ function notifyDebug(): void {
   }
 }
 
+function noteHealth(rt: SyncRuntime, request: LastRequest): void {
+  rt.latestRequest = request;
+  if (request.ok) rt.lastOkAt = Math.max(rt.lastOkAt, request.at);
+}
+
+// `rt` is null for the boot-time prime, which has no session yet.
+function notePull(rt: SyncRuntime | null, request: LastRequest): void {
+  lastPull = request;
+  if (rt) noteHealth(rt, request);
+}
+
+function notePush(rt: SyncRuntime, request: LastRequest): void {
+  lastPush = request;
+  noteHealth(rt, request);
+}
+
 function errorMessage(e: unknown): string {
   if (e instanceof Error) return e.message;
   try {
@@ -208,6 +257,30 @@ function errorMessage(e: unknown): string {
   } catch {
     return 'unknown error';
   }
+}
+
+const SECURITY_CHECK_ERROR = 'security-check';
+
+function challengeError(res: Response): { error?: string } {
+  return isSecurityChallengeResponse(res) ? { error: SECURITY_CHECK_ERROR } : {};
+}
+
+// How sync is doing, for the reader rather than for /debug: `off` when signed
+// out, `pending` before the first answer, then the outcome of the latest
+// request.
+export type CloudSyncHealth = 'off' | 'pending' | 'ok' | 'blocked' | 'failed';
+
+export function getCloudSyncHealth(): CloudSyncHealth {
+  if (!runtime) return 'off';
+  const { latestRequest } = runtime;
+  if (!latestRequest) return 'pending';
+  if (latestRequest.ok) return 'ok';
+  return latestRequest.error === SECURITY_CHECK_ERROR ? 'blocked' : 'failed';
+}
+
+// When this session last synced, or 0.
+export function getCloudSyncLastOkAt(): number {
+  return runtime?.lastOkAt ?? 0;
 }
 
 function asEntries(list: SyncEntry[]): SyncEntry[] {
@@ -310,21 +383,7 @@ function applyServerState(state: SyncState): void {
     const incoming = state[list] ?? [];
     const merged = mergeEntries(readLocal(list), incoming);
     writeLocal(list, merged);
-    // Advance the watermark only past entries the server is known to
-    // cover. Blindly bumping to the server's max `at` would classify
-    // every *local-only* entry older than that as "already pushed" —
-    // collectDelta would skip it forever, so e.g. pins made on this
-    // device before sign-in would never reach the server once another
-    // device had pushed anything newer.
-    if (!runtime) continue;
-    const incomingAt = new Map(incoming.map((e) => [e.id, e.at]));
-    let bump = maxAt(incoming);
-    for (const e of merged) {
-      const serverAt = incomingAt.get(e.id);
-      const coveredByServer = serverAt !== undefined && serverAt >= e.at;
-      if (!coveredByServer && e.at <= bump) bump = e.at - 1;
-    }
-    runtime.lastPushed[list] = Math.max(runtime.lastPushed[list], bump);
+    if (runtime) noteServerEntries(runtime.serverAt[list], incoming);
   }
   if (state.avatar) {
     // LWW on a single record: strictly-newer server `at` overwrites
@@ -380,19 +439,14 @@ function applyServerState(state: SyncState): void {
 
 function collectDelta(): SyncState {
   if (!runtime) return { pinned: [], favorite: [], hidden: [], done: [] };
+  const { serverAt } = runtime;
+  const unsent = (list: ListName) =>
+    readLocal(list).filter((e) => e.at > (serverAt[list].get(e.id) ?? -1));
   const delta: SyncState = {
-    pinned: readLocal('pinned').filter(
-      (e) => e.at > runtime!.lastPushed.pinned,
-    ),
-    favorite: readLocal('favorite').filter(
-      (e) => e.at > runtime!.lastPushed.favorite,
-    ),
-    hidden: readLocal('hidden').filter(
-      (e) => e.at > runtime!.lastPushed.hidden,
-    ),
-    done: readLocal('done').filter(
-      (e) => e.at > runtime!.lastPushed.done,
-    ),
+    pinned: unsent('pinned'),
+    favorite: unsent('favorite'),
+    hidden: unsent('hidden'),
+    done: unsent('done'),
   };
   const localPrefs = getStoredAvatarPrefs();
   const candidate = toSyncAvatar(localPrefs);
@@ -407,18 +461,118 @@ function collectDelta(): SyncState {
   return delta;
 }
 
+function isEmptyDelta(delta: SyncState): boolean {
+  return (
+    LIST_NAMES.every((list) => delta[list].length === 0) &&
+    !delta.avatar &&
+    !delta.hotThresholds
+  );
+}
+
+// === Sync mark ===
+//
+// What the server held when this browser last had nothing left to send, so
+// /debug can count waiting changes while signed out, when there's no runtime
+// to compare against. Ids and times only, never whose account it was.
+export const SYNC_MARK_KEY = 'newshacker:cloudSyncMark';
+
+interface SyncMark {
+  at: number;
+  // Entries the server already holds whose `at` is later than the mark
+  // itself, because the device that wrote them has a fast clock.
+  ahead: Record<ListName, Array<[number, number]>>;
+  avatarAt: number;
+  hotAt: number;
+}
+
+function saveSyncMark(rt: SyncRuntime): void {
+  const at = Date.now();
+  const ahead = (list: ListName) =>
+    [...rt.serverAt[list]].filter(([, entryAt]) => entryAt > at);
+  const mark: SyncMark = {
+    at,
+    ahead: {
+      pinned: ahead('pinned'),
+      favorite: ahead('favorite'),
+      hidden: ahead('hidden'),
+      done: ahead('done'),
+    },
+    avatarAt: rt.lastPushedAvatar,
+    hotAt: rt.lastPushedHotThresholds,
+  };
+  try {
+    window.localStorage.setItem(SYNC_MARK_KEY, JSON.stringify(mark));
+  } catch (e) {
+    // Only costs the signed-out count on /debug.
+    console.debug('[cloudSync] could not save the sync mark:', errorMessage(e));
+  }
+}
+
+function readSyncMark(): SyncMark | null {
+  try {
+    const raw = window.localStorage.getItem(SYNC_MARK_KEY);
+    if (!raw) return null;
+    const mark = JSON.parse(raw) as Partial<SyncMark> | null;
+    if (
+      typeof mark?.at !== 'number' ||
+      typeof mark.avatarAt !== 'number' ||
+      typeof mark.hotAt !== 'number' ||
+      !LIST_NAMES.every((list) => Array.isArray(mark.ahead?.[list]))
+    ) {
+      return null;
+    }
+    return mark as SyncMark;
+  } catch (e) {
+    console.debug('[cloudSync] could not read the sync mark:', errorMessage(e));
+    return null;
+  }
+}
+
+function signedOutPending(): Pick<
+  CloudSyncDebugSnapshot,
+  'pendingCount' | 'pendingKnown' | 'pendingAvatar' | 'pendingHotThresholds'
+> {
+  const mark = readSyncMark();
+  if (!mark) {
+    return {
+      pendingCount: { pinned: 0, favorite: 0, hidden: 0, done: 0 },
+      pendingKnown: false,
+      pendingAvatar: false,
+      pendingHotThresholds: false,
+    };
+  }
+  const count = (list: ListName) => {
+    const ahead = new Map(mark.ahead[list]);
+    return readLocal(list).filter(
+      (e) => e.at > mark.at && e.at > (ahead.get(e.id) ?? -1),
+    ).length;
+  };
+  return {
+    pendingCount: {
+      pinned: count('pinned'),
+      favorite: count('favorite'),
+      hidden: count('hidden'),
+      done: count('done'),
+    },
+    pendingKnown: true,
+    pendingAvatar: localAvatarAt() > mark.avatarAt,
+    pendingHotThresholds: localHotThresholdsAt() > mark.hotAt,
+  };
+}
+
 // The GET half of a pull, with none of the applying. Split out so the
 // boot-time prime below can put the request on the wire before there's
 // a runtime to apply the answer to.
 async function fetchSyncState(
   fetchImpl: typeof fetch,
   startedAt: number,
+  rt: SyncRuntime | null,
 ): Promise<SyncState | null> {
   let res: Response;
   try {
     res = await fetchImpl('/api/sync', { method: 'GET' });
   } catch (e) {
-    lastPull = { at: startedAt, ok: false, error: errorMessage(e) };
+    notePull(rt, { at: startedAt, ok: false, error: errorMessage(e) });
     notifyDebug();
     return null;
   }
@@ -426,7 +580,12 @@ async function fetchSyncState(
     // The origin's own proof that this browser has nothing to sync —
     // stop priming boot pulls for it until it signs in again.
     if (res.status === 401) writeSyncHint(false);
-    lastPull = { at: startedAt, ok: false, status: res.status };
+    notePull(rt, {
+      at: startedAt,
+      ok: false,
+      status: res.status,
+      ...challengeError(res),
+    });
     notifyDebug();
     return null;
   }
@@ -434,27 +593,27 @@ async function fetchSyncState(
   try {
     server = await res.json();
   } catch {
-    lastPull = {
+    notePull(rt, {
       at: startedAt,
       ok: false,
       status: res.status,
       error: 'invalid-json',
-    };
+    });
     notifyDebug();
     return null;
   }
   if (!isSyncState(server)) {
-    lastPull = {
+    notePull(rt, {
       at: startedAt,
       ok: false,
       status: res.status,
       error: 'invalid-shape',
-    };
+    });
     notifyDebug();
     return null;
   }
   writeSyncHint(true);
-  lastPull = {
+  notePull(rt, {
     at: startedAt,
     ok: true,
     status: res.status,
@@ -466,7 +625,7 @@ async function fetchSyncState(
     },
     avatar: !!server.avatar,
     hotThresholds: !!server.hotThresholds,
-  };
+  });
   return server;
 }
 
@@ -477,7 +636,7 @@ async function pull(): Promise<void> {
   // must not apply user A's server state to user B's session.
   const rt = runtime;
   rt.lastPullAttemptAt = Date.now();
-  const server = await fetchSyncState(rt.fetchImpl, rt.lastPullAttemptAt);
+  const server = await fetchSyncState(rt.fetchImpl, rt.lastPullAttemptAt, rt);
   // Bail if sync was stopped or restarted for another user while the
   // GET was in flight — the response belongs to the old session.
   if (server && runtime === rt) applyServerState(server);
@@ -584,7 +743,7 @@ export function primeCloudSyncPull(
   if (!hasSyncHint()) return Promise.resolve(null);
   const at = opts.now ?? Date.now();
   const generation = syncGeneration;
-  const state = fetchSyncState(opts.fetchImpl ?? trackedFetch, at).then(
+  const state = fetchSyncState(opts.fetchImpl ?? trackedFetch, at, null).then(
     (server) => {
       // Merge it into the local stores the moment it lands rather than
       // holding it for startCloudSync: the stores are what the UI reads
@@ -672,6 +831,7 @@ async function initialPull(
     return;
   }
   applyServerState(server);
+  noteHealth(rt, { at: primed.at, ok: true });
   notifyDebug();
 }
 
@@ -691,19 +851,16 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
     delta.done.length;
   const hasAvatarDelta = !!delta.avatar;
   const hasHotDelta = !!delta.hotThresholds;
-  if (total === 0 && !hasAvatarDelta && !hasHotDelta) return;
+  if (total === 0 && !hasAvatarDelta && !hasHotDelta) {
+    saveSyncMark(rt);
+    return;
+  }
 
   const deltaCounts: Record<ListName, number> = {
     pinned: delta.pinned.length,
     favorite: delta.favorite.length,
     hidden: delta.hidden.length,
     done: delta.done.length,
-  };
-  const deltaMax = {
-    pinned: maxAt(delta.pinned),
-    favorite: maxAt(delta.favorite),
-    hidden: maxAt(delta.hidden),
-    done: maxAt(delta.done),
   };
   const deltaAvatarAt = delta.avatar ? delta.avatar.at : 0;
   const deltaHotAt = delta.hotThresholds ? delta.hotThresholds.at : 0;
@@ -730,26 +887,27 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
   try {
     res = await rt.fetchImpl('/api/sync', init);
   } catch (e) {
-    lastPush = {
+    notePush(rt, {
       at: startedAt,
       ok: false,
       counts: deltaCounts,
       avatar: hasAvatarDelta,
       hotThresholds: hasHotDelta,
       error: errorMessage(e),
-    };
+    });
     notifyDebug();
     return;
   }
   if (!res.ok) {
-    lastPush = {
+    notePush(rt, {
       at: startedAt,
       ok: false,
       status: res.status,
       counts: deltaCounts,
       avatar: hasAvatarDelta,
       hotThresholds: hasHotDelta,
-    };
+      ...challengeError(res),
+    });
     notifyDebug();
     return;
   }
@@ -758,7 +916,7 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
   try {
     server = await res.json();
   } catch {
-    lastPush = {
+    notePush(rt, {
       at: startedAt,
       ok: false,
       status: res.status,
@@ -766,12 +924,12 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
       avatar: hasAvatarDelta,
       hotThresholds: hasHotDelta,
       error: 'invalid-json',
-    };
+    });
     notifyDebug();
     return;
   }
   if (!isSyncState(server)) {
-    lastPush = {
+    notePush(rt, {
       at: startedAt,
       ok: false,
       status: res.status,
@@ -779,7 +937,7 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
       avatar: hasAvatarDelta,
       hotThresholds: hasHotDelta,
       error: 'invalid-shape',
-    };
+    });
     notifyDebug();
     return;
   }
@@ -789,28 +947,28 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
   // would contaminate the new session's watermarks. Still record the
   // outcome so the debug panel reflects what happened on the wire.
   if (runtime !== rt) {
-    lastPush = {
+    notePush(rt, {
       at: startedAt,
       ok: true,
       status: res.status,
       counts: deltaCounts,
       avatar: hasAvatarDelta,
       hotThresholds: hasHotDelta,
-    };
+    });
     notifyDebug();
     return;
   }
 
-  // Raise the high-water mark for everything we just successfully
-  // pushed, BEFORE applying the server response. If we bumped only
+  // Note everything we just successfully pushed as on the server,
+  // BEFORE applying the server response. If we bumped only
   // after applyServerState, a concurrent change event firing between
   // the two calls could trigger a schedulePush that re-sends the same
   // delta. Bumping first makes collectDelta correctly skip entries
   // that are already on the server.
-  rt.lastPushed.pinned = Math.max(rt.lastPushed.pinned, deltaMax.pinned);
-  rt.lastPushed.favorite = Math.max(rt.lastPushed.favorite, deltaMax.favorite);
-  rt.lastPushed.hidden = Math.max(rt.lastPushed.hidden, deltaMax.hidden);
-  rt.lastPushed.done = Math.max(rt.lastPushed.done, deltaMax.done);
+  noteServerEntries(rt.serverAt.pinned, delta.pinned);
+  noteServerEntries(rt.serverAt.favorite, delta.favorite);
+  noteServerEntries(rt.serverAt.hidden, delta.hidden);
+  noteServerEntries(rt.serverAt.done, delta.done);
   if (hasAvatarDelta) {
     rt.lastPushedAvatar = Math.max(rt.lastPushedAvatar, deltaAvatarAt);
   }
@@ -822,14 +980,15 @@ async function push(opts: { keepalive?: boolean } = {}): Promise<void> {
   }
 
   applyServerState(server);
-  lastPush = {
+  if (isEmptyDelta(collectDelta())) saveSyncMark(rt);
+  notePush(rt, {
     at: startedAt,
     ok: true,
     status: res.status,
     counts: deltaCounts,
     avatar: hasAvatarDelta,
     hotThresholds: hasHotDelta,
-  };
+  });
   notifyDebug();
 }
 
@@ -1020,7 +1179,7 @@ export async function startCloudSync(
 
   const rt: SyncRuntime = {
     username,
-    lastPushed: { pinned: 0, favorite: 0, hidden: 0, done: 0 },
+    serverAt: emptyServerAt(),
     lastPushedAvatar: 0,
     lastPushedHotThresholds: 0,
     pushTimer: null,
@@ -1032,6 +1191,8 @@ export async function startCloudSync(
     fetchImpl,
     debounceMs: opts.debounceMs ?? SYNC_DEBOUNCE_MS,
     lastPullAttemptAt: 0,
+    latestRequest: null,
+    lastOkAt: 0,
   };
   runtime = rt;
 
@@ -1106,9 +1267,7 @@ export function getCloudSyncDebug(): CloudSyncDebugSnapshot {
       lastPushed: { pinned: 0, favorite: 0, hidden: 0, done: 0 },
       lastPushedAvatar: 0,
       lastPushedHotThresholds: 0,
-      pendingCount: { pinned: 0, favorite: 0, hidden: 0, done: 0 },
-      pendingAvatar: false,
-      pendingHotThresholds: false,
+      ...signedOutPending(),
       push: { inFlight: false, queued: false, timerPending: false },
       lastPull,
       lastPush,
@@ -1119,7 +1278,12 @@ export function getCloudSyncDebug(): CloudSyncDebugSnapshot {
   return {
     running: true,
     username: runtime.username,
-    lastPushed: { ...runtime.lastPushed },
+    lastPushed: {
+      pinned: maxServerAt(runtime.serverAt.pinned),
+      favorite: maxServerAt(runtime.serverAt.favorite),
+      hidden: maxServerAt(runtime.serverAt.hidden),
+      done: maxServerAt(runtime.serverAt.done),
+    },
     lastPushedAvatar: runtime.lastPushedAvatar,
     lastPushedHotThresholds: runtime.lastPushedHotThresholds,
     pendingCount: {
@@ -1128,6 +1292,7 @@ export function getCloudSyncDebug(): CloudSyncDebugSnapshot {
       hidden: delta.hidden.length,
       done: delta.done.length,
     },
+    pendingKnown: true,
     pendingAvatar: !!delta.avatar,
     pendingHotThresholds: !!delta.hotThresholds,
     push: {

@@ -121,6 +121,7 @@ export interface FeedItemsState {
   // stories yet." empty state flash during rehydrate.
   isPending: boolean;
   isError: boolean;
+  error?: unknown;
   isFetchingMore: boolean;
   hasMore: boolean;
   // A background refresh of the visible list is in flight while we already
@@ -243,7 +244,9 @@ export function useFeedItems(feed: Feed): FeedItemsState {
   const { isRefreshing, refreshFailed } = deriveRefreshState({
     hasData: items.length > 0,
     refetching,
-    latestAttemptFailed: ids.errorUpdatedAt > ids.dataUpdatedAt,
+    latestAttemptFailed:
+      ids.errorUpdatedAt > ids.dataUpdatedAt ||
+      pages.errorUpdatedAt > pages.dataUpdatedAt,
   });
 
   return {
@@ -262,6 +265,7 @@ export function useFeedItems(feed: Feed): FeedItemsState {
         pages.isPending &&
         items.length === 0),
     isError: ids.isError || pages.isError,
+    error: ids.error ?? pages.error,
     isFetchingMore: isFetchingNextPage,
     hasMore: !!hasNextPage,
     isRefreshing,

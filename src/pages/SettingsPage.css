@@ -212,3 +212,20 @@
   align-items: center;
   min-height: var(--tap-min);
 }
+
+.settings-page__status {
+  margin: 0 0 4px;
+}
+
+.settings-page__sign-in {
+  display: inline-flex;
+  align-items: center;
+  min-width: var(--tap-min);
+  min-height: var(--tap-min);
+  color: var(--nh-orange);
+  font-weight: 600;
+}
+
+.settings-page__sign-in:active {
+  background: var(--nh-pressed);
+}

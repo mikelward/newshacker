@@ -510,6 +510,7 @@ diagnosing.
    - Sticky header with the orange "n" tile mark (home-indicator variant), wordmark, and current feed name.
    - Top nav tabs for feed switching, integrated into the header.
    - Back button on thread/user pages.
+   - Screen transitions: a new screen slides in (an eighth of the width plus a fade, 250 ms), matching the Android apps; Back and forward don't animate, leaving the phone's back-swipe animation to the browser. React's `<ViewTransition>` drives it (`PageTransition`); see NAVIGATION.md.
 
 ### Accounts (shipped)
 
@@ -520,16 +521,31 @@ diagnosing.
      `https://news.ycombinator.com/login` (form body `acct=<u>&pw=<p>&goto=news`).
      On success HN returns a `Set-Cookie: user=<username>&<hash>` header;
      we capture the value and re-set it on our own origin as an HTTP-only,
-     Secure, SameSite=Lax cookie named `hn_session`. The browser cannot
+     Secure, SameSite=Lax cookie named `hn_session`, alongside an
+     equally HTTP-only `hn_session_sig` cookie: an HMAC-SHA256 of that
+     value keyed by the server-only `SESSION_SECRET`. The browser cannot
      send cookies to news.ycombinator.com from our origin, so every future
      write (vote, etc.) goes through a serverless function that attaches
      the HN cookie server-side. The raw HN cookie value is **never**
      exposed to client JS.
    - The username is parsed from the HN cookie value (`username&hash`,
      ampersand-separated) and returned in the login response. `GET /api/me`
-     returns `{ username }` when the session cookie is present, `401`
-     otherwise — used on client boot to rehydrate auth state without a
-     round trip to HN.
+     returns `{ username }` when the session cookie carries a matching
+     signature, `401` otherwise — used on client boot to rehydrate auth
+     state without a round trip to HN.
+   - **Signed sessions.** Every endpoint that trusts the username in
+     `hn_session` without asking HN (`/api/me`, `/api/sync`,
+     `/api/connect-token`, `/api/admin-telemetry-action`) first checks
+     `hn_session_sig` against its own HMAC of the cookie value
+     (constant-time compare). A missing or mismatched signature reads as
+     signed out, so only a cookie `/api/login` issued after HN confirmed
+     the password is accepted. Endpoints that forward the cookie to HN
+     (vote, favorites, `/admin`) still send the raw HN value. If
+     `SESSION_SECRET` is unset in a deployed environment, login answers
+     `503` and every cookie reads as signed out, with an error in the
+     function log; local dev and tests fall back to a built-in dev-only
+     key. Rotating `SESSION_SECRET` signs everyone out once; they sign in
+     again as usual.
    - **Auth survives transient failures and refreshes in the background.**
      The `['me']` query is persisted, so a returning reader paints
      signed-in instantly. Only a real `401` (the origin's proof the
@@ -547,7 +563,15 @@ diagnosing.
      the moment the network returns. A cached, pinned thread renders from
      the persisted cache regardless of auth state — reading offline never
      depends on `/api/me` answering.
-   - `POST /api/logout` clears the cookie. Since the HN cookie lives on
+   - **An unexpected sign-out says so.** When the server answers `401` in a
+     browser that was signed in and never tapped **Log out**, a notice under
+     the header reads "You were signed out. Sync is off." with **Sign in** and
+     a dismiss button. It survives reloads until one of them is used. The
+     browser remembers only that it should be signed in, never as whom.
+   - **A security check on sign-in is named.** If the host's bot check answers
+     instead of `/api/login`, the form says so and offers **Reload** rather
+     than a generic failure.
+   - `POST /api/logout` clears both cookies. Since the HN cookie lives on
      news.ycombinator.com, logging out of newshacker does not log you out
      of HN itself (by design).
    - Credentials pass through our server in plaintext over TLS, as the
@@ -685,8 +709,8 @@ diagnosing.
    (shipped).** Each of the three lists plus the avatar-prefs record
    mirrors to a `/api/sync` serverless endpoint backed by the
    existing Upstash Redis (the same store powering the AI summary
-   cache). Identity is the HN username from the `hn_session` cookie
-   — no separate signup. Lists are `{ id, at, deleted? }` tuples;
+   cache). Identity is the HN username from the signed `hn_session`
+   cookie (see *Signed sessions*) — no separate signup. Lists are `{ id, at, deleted? }` tuples;
    "deleted" is a tombstone so an unpin on device A cannot be
    resurrected by device B's stale local pin. Merge is last-write-
    wins per id, with the latest `at` winning. Avatar is a single
@@ -723,7 +747,12 @@ diagnosing.
    Closing that window would need an atomic server-side merge (see
    `TODO.md` § "Atomic /api/sync merge"). Fails open: if the sync
    endpoint is down, `localStorage` keeps working exactly as today —
-   sync is purely additive.
+   sync is purely additive. A store outage answers `503`, never empty
+   lists, so a client can't mistake it for a successful sync. When the
+   host's bot check is what blocks sync, a notice under the header says
+   so and offers **Reload**. `/debug` counts waiting changes even while
+   signed out, or says it can't know if this browser has never completed
+   a sync.
    - **Opened/read history is out of scope for v1, and may stay that
      way.** The `newshacker:openedStoryIds` store grows fast (one
      entry per story tapped, unbounded in principle) and its
@@ -1125,12 +1154,14 @@ remain inline in it. Same simple-content-page shell as `/about` / `/help`
 - **Hot rule** — the same threshold editor (`HotRuleEditor`, shared with the
   `/hot` toolbar panel; both edit the one `newshacker:hotThresholds` record via
   `useHotThresholds`). See *Hot rule card*.
+- **Account** — who is signed in, and whether sync is working (last synced,
+  blocked, or failed); signed out, it says sync is off and links to sign-in.
 - **Connected apps** — issue an app token to a companion app (Readmo). **Only
   shown when signed in** (the token acts as your HN identity). See *Connecting a
   companion app*.
 - **More** — links to Help, About, and Debug.
 
-Everything on the page except *Connected apps* is per-device and stored in
+Everything on the page except *Account* and *Connected apps* is per-device and stored in
 `localStorage`; the appearance/reading/hot sections fetch nothing. *Connected
 apps* is the one server-backed section — it lists/mints/revokes tokens for the
 signed-in user via `/api/connect-token`, and is simply absent when logged out.
@@ -1204,8 +1235,8 @@ item id from the story and writes it into this user's `done` sync list.
 - **Issuance (`/api/connect-token`).** `POST` mints a token and returns it
   **once** (`nht_…`); `GET` lists existing tokens **redacted** (id / label /
   last4 / createdAt — never the secret or its hash); `DELETE {id}` revokes one.
-  Auth is the same `hn_session`-presence-as-intent stance as `/api/me` and
-  `/api/sync` (no HN round-trip). Only the token's **SHA-256 hash** is stored
+  Auth is the same signed `hn_session` check as `/api/me` and `/api/sync`
+  (no HN round-trip). Only the token's **SHA-256 hash** is stored
   (`newshacker:apptoken:<hash>` → username, plus a redacted per-user list at
   `newshacker:apptokens:<username>`), so a Redis dump never yields a usable
   token. Capped at 20 tokens/user.
@@ -1213,15 +1244,17 @@ item id from the story and writes it into this user's `done` sync list.
   `Authorization: Bearer <token>` as an alternative to the cookie: it hashes the
   token and looks up the owner. A valid cookie still **wins** when both are
   present. No CORS/SameSite change was needed — the token travels on a
-  server-to-server request, not a browser cross-site fetch.
+  server-to-server request, not a browser cross-site fetch. A bearer caller
+  also gets `account: { username, browserPushedAt? }`: whose account the token
+  is for, and when a signed-in newshacker browser last pushed, so the app can
+  show both. That time is one extra number in the existing sync record.
 - **UI.** The *Connected apps* Settings section (`<ConnectedApps>`), shown only
   when signed in: a **Generate token** button reveals the new token once with a
   **Copy** action and a "you won't see it again" note, above a list of existing
   tokens each with **Revoke**. Buttons meet the 44px touch floor.
 - **Cost/reliability (rule 11):** reuses the existing Upstash Redis (a couple of
   small keys per user) — **$0**, no new infra or third-party call. New failure
-  mode: token store down → issuance returns 503 and the bearer branch falls
-  through to 401, i.e. the mirror no-ops; cookie sync and the whole read path
+  mode: token store down → issuance and the bearer branch both return 503, i.e. the mirror no-ops; cookie sync and the whole read path
   are unaffected. Revocation is immediate (deletes the hash lookup).
 - **TODO — consider B3 (OAuth-style linking).** Today's flow is **B2**: the user
   copy-pastes the token into Readmo. A future **B3** would replace the paste with
@@ -1306,7 +1339,7 @@ The client decides whether to fire by checking the build-time `VERCEL_ENV` (mirr
 - `telemetry:user:<username>` — every logged-in event, regardless of which environment it came from. So a logged-in pin on a preview deploy contributes to the same bucket as a logged-in pin on production. (Eventually-separate preview Redis is tracked in `TODO.md`; the per-user bucket scheme means that even before that lands, your data isn't being polluted by anonymous preview visitors — only the `anon` bucket is.)
 - `telemetry:preview:anon` — anonymous events (only accepted on preview). Single shared bucket; no per-visitor identification because a per-browser id would be overkill at preview's audience size.
 
-**Auth model on the endpoints (deliberately asymmetric).** `POST /api/admin-telemetry-action` reads the username straight off the `hn_session` cookie's `username&hash` prefix and skips the HN round-trip, mirroring `/api/me`. The worst case of accepting a forged cookie on the *write* path is "noise in the operator's own dataset" — bad but not catastrophic, and not worth doubling HN traffic over. `GET /api/admin-telemetry-events` *does* round-trip to HN to confirm identity (per `AGENTS.md` rule 13) because the read path returns operator data and a forged cookie there would leak telemetry.
+**Auth model on the endpoints.** `POST /api/admin-telemetry-action` takes the username from the signed `hn_session` cookie (see *Signed sessions*), the same check as `/api/me`, with no HN round-trip on this hot path; an unsigned cookie counts as anonymous. `GET /api/admin-telemetry-events` round-trips to HN to confirm identity (per `AGENTS.md` rule 13) because the read path returns operator data.
 
 **Local mirror.** Every emitted event is also appended to a per-device localStorage ring buffer (`newshacker:telemetry:events`, capped at the last 2 000 entries). The `/admin` view reads server *and* local, deduping on `eventTime|id|action`, so the page renders something even when the server endpoint is unreachable (e.g. a fresh device before the first round-trip lands, or a 503 from Redis). First-per-story dedup is per-device only — first-pinning the same story on two devices yields two events. Accepted noise.
 
@@ -1903,7 +1936,10 @@ id-list retry policy (`feedQueryRetry`).
 - Vercel project connected to the repo. `main` → production, all branches → preview.
 - Environment variables (only needed for stretch features):
   - `HN_COOKIE_NAME=user` (matches HN's cookie name)
-  - `SESSION_COOKIE_NAME=hn_session` (our own cookie name on our origin)
+  - `SESSION_COOKIE_NAME=hn_session` (our own cookie name on our origin;
+    its signature cookie is the same name plus `_sig`)
+  - `SESSION_SECRET` (**required** in Production and Preview: the key that
+    signs session cookies; see *Signed sessions*)
   - `ADMIN_USERNAME=mikelward` (HN username permitted to load
     `/api/admin` and see `/admin`; defaults to `mikelward`)
 

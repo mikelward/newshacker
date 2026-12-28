@@ -33,6 +33,12 @@ returns you to the previous screen **at the scroll position you left
 it at**. Navigating forward (tapping a story, switching feeds) always
 starts at the top.
 
+Moving to a new screen slides it in: an eighth of the width plus a
+fade, 250 ms, while the old one fades out beneath it. The header stays
+still. Back and forward don't animate: on phones the browser draws its
+own back-swipe animation. Browsers without view transitions, and
+anyone with Reduce motion on, see the new screen at once.
+
 ## A story row
 
 Each row in a feed has at most three tap targets, left to right:

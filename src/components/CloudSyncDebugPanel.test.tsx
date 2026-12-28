@@ -12,6 +12,7 @@ function snap(overrides: Partial<CloudSyncDebugSnapshot> = {}): CloudSyncDebugSn
     lastPushedAvatar: 0,
     lastPushedHotThresholds: 0,
     pendingCount: { pinned: 0, favorite: 0, hidden: 0, done: 0 },
+    pendingKnown: true,
     pendingAvatar: false,
     pendingHotThresholds: false,
     push: { inFlight: false, queued: false, timerPending: false },
@@ -41,6 +42,19 @@ describe('<CloudSyncDebugPanel>', () => {
     // Both buttons disabled when we're not running.
     expect(screen.getByTestId('cloud-sync-pull-now')).toBeDisabled();
     expect(screen.getByTestId('cloud-sync-push-now')).toBeDisabled();
+  });
+
+  it("says when it can't know what is waiting", () => {
+    render(
+      <CloudSyncDebugPanel
+        getSnapshot={() =>
+          snap({ running: false, username: null, pendingKnown: false })
+        }
+        subscribe={() => () => {}}
+      />,
+    );
+    expect(screen.getByText('unknown until you sign in')).toBeInTheDocument();
+    expect(screen.queryByText('no unpushed changes')).toBeNull();
   });
 
   it('shows the signed-in username and pending-count summary', () => {

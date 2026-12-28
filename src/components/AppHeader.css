@@ -1,4 +1,7 @@
 .app-header {
+  /* Its own snapshot in screen transitions (PageTransition), drawn
+     above the screens so the old one, still scrolled, can't cover it. */
+  view-transition-name: nh-header;
   position: sticky;
   top: 0;
   z-index: 10;

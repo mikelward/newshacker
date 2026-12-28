@@ -90,4 +90,31 @@ describe('<ConnectedApps>', () => {
       expect(mocked.revokeToken).toHaveBeenCalledWith('a'),
     );
   });
+
+  it('clears the just-created raw token when switching accounts', async () => {
+    mocked.listTokens.mockResolvedValue([]);
+    mocked.createToken.mockResolvedValue({
+      id: 'tok-1',
+      label: 'Readmo',
+      last4: '9999',
+      createdAt: 1,
+      token: 'nht_alice_secret_9999',
+    });
+    const client = clientWithUser({ username: 'alice' });
+    renderWithProviders(<ConnectedApps />, { client });
+
+    fireEvent.click(
+      await screen.findByRole('button', { name: /generate token/i }),
+    );
+    expect(await screen.findByText('nht_alice_secret_9999')).toBeTruthy();
+
+    // Sign out alice and sign in bob on the same mounted component tree.
+    client.setQueryData(ME_QUERY_KEY, null);
+    await waitFor(() =>
+      expect(screen.queryByText('nht_alice_secret_9999')).toBeNull(),
+    );
+    client.setQueryData(ME_QUERY_KEY, { username: 'bob' });
+    await screen.findByRole('button', { name: /generate token/i });
+    expect(screen.queryByText('nht_alice_secret_9999')).toBeNull();
+  });
 });

@@ -84,8 +84,8 @@ Staged so each phase lands as a working, shippable increment. Each phase ends wi
   2. `POST https://news.ycombinator.com/login` with `application/x-www-form-urlencoded`, body `acct=<u>&pw=<p>&goto=news`, `redirect: 'manual'`.
   3. Reads the `Set-Cookie` header for `user=<value>`. A missing `user=` cookie means HN rejected the credentials; the endpoint returns 401.
   4. On success, sets an HTTP-only, Secure, SameSite=Lax `hn_session` cookie on our origin containing the HN cookie value. Username is parsed from the HN cookie value (`username&hash`, split on `&`) and returned in the response body.
-- `api/me.ts`: returns `{ username }` parsed from the `hn_session` cookie; 401 if absent. No round trip to HN — the cookie is the source of truth on boot.
-- `api/logout.ts`: clears `hn_session` with a `Max-Age=0` overwrite.
+- `api/me.ts`: returns `{ username }` parsed from the `hn_session` cookie when its `hn_session_sig` HMAC (keyed by `SESSION_SECRET`) matches; 401 otherwise. No round trip to HN.
+- `api/logout.ts`: clears `hn_session` and `hn_session_sig` with a `Max-Age=0` overwrite.
 - Outbound HN fetch sends a realistic desktop User-Agent plus an `accept-language` header. Node's default `undici/*` UA can make HN reject the login without setting the `user` cookie, which surfaces to the user as "Bad login" even with correct credentials. The UA is logged-in browser-identical rather than identifying as `newshacker`, because HN's login flow does not advertise a bot-friendly path.
 - Client: `useAuth()` hook (`['me']` React Query key), `<LoginPage>` form with username/password + inline error, and a header `HeaderAccountMenu` chip in the top-right — anonymous silhouette → `/login` when logged out; initial-on-colored-disc with a dropdown (username, karma, View profile, Log out) when logged in. Palette excludes HN orange so it never fights the brand mark.
 - Tests:

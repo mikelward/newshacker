@@ -50,6 +50,25 @@ describe('LoginPage', () => {
     ).toBeInTheDocument();
   });
 
+  it('says a security check blocked sign-in and offers Reload', async () => {
+    mockFetchSequence([
+      jsonResponse({ error: 'Not authenticated' }, 401),
+      new Response('<!doctype html>', {
+        status: 429,
+        headers: { 'x-vercel-mitigated': 'challenge' },
+      }),
+    ]);
+    const user = userEvent.setup();
+    renderWithProviders(<App />, { route: '/login' });
+    await user.type(screen.getByTestId('login-username'), 'alice');
+    await user.type(screen.getByTestId('login-password'), 'secret');
+    await user.click(screen.getByTestId('login-submit'));
+    expect(await screen.findByTestId('login-error')).toHaveTextContent(
+      /security check/i,
+    );
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
+  });
+
   it('submits to /api/login and navigates to /top on success', async () => {
     const fetchMock = mockFetchSequence([
       jsonResponse({ error: 'Not authenticated' }, 401), // initial /api/me

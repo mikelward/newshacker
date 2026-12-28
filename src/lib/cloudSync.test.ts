@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getCloudSyncDebug,
+  getCloudSyncHealth,
+  getCloudSyncLastOkAt,
   mergeEntries,
   noteCloudSyncAuthChange,
   primeCloudSyncPull,
@@ -315,6 +317,64 @@ describe('cloudSync lifecycle', () => {
     expect(body.pinned).toContainEqual({ id: 1, at: T.T1 });
   });
 
+  // A device whose clock runs ahead leaves entries in this one's future;
+  // they must not stop what is done here afterwards from being sent.
+  function fastClockServer(state: Partial<SyncState>) {
+    const posts: SyncState[] = [];
+    const fetchImpl = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          posts.push(JSON.parse(init.body as string) as SyncState);
+        }
+        return jsonResponse({ ...emptyState(), ...state });
+      },
+    ) as FetchMock;
+    return { posts, fetchImpl };
+  }
+  const AHEAD = 5 * 60_000;
+
+  it('pushes a new pin after pulling one from a device with a fast clock', async () => {
+    const { posts, fetchImpl } = fastClockServer({
+      pinned: [{ id: 1, at: Date.now() + AHEAD }],
+    });
+    await startCloudSync('alice', { fetchImpl, debounceMs: 0 });
+    await drain();
+    addPinnedId(2);
+    await drain();
+    expect(posts.map((p) => p.pinned.map((e) => e.id))).toEqual([[2]]);
+  });
+
+  it('pushes a new pin after unpinning one from a device with a fast clock', async () => {
+    const { posts, fetchImpl } = fastClockServer({
+      pinned: [{ id: 1, at: Date.now() + AHEAD }],
+    });
+    await startCloudSync('alice', { fetchImpl, debounceMs: 0 });
+    await drain();
+    removePinnedId(1);
+    await drain();
+    addPinnedId(2);
+    await drain();
+    expect(posts.map((p) => p.pinned.map((e) => e.id))).toEqual([[1], [2]]);
+  });
+
+  it('keeps and pushes settings saved over ones from a device with a fast clock', async () => {
+    const at = Date.now() + AHEAD;
+    const { posts, fetchImpl } = fastClockServer({
+      avatar: { source: 'github', githubUsername: 'old', at },
+      hotThresholds: { ...DEFAULT_HOT_THRESHOLDS, topScoreMin: 110, at },
+    });
+    await startCloudSync('alice', { fetchImpl, debounceMs: 0 });
+    await drain();
+    setStoredAvatarPrefs({ source: 'none' });
+    setStoredHotThresholds({ ...getStoredHotThresholds(), topScoreMin: 220 });
+    await drain();
+    expect(posts.at(-1)?.avatar?.source).toBe('none');
+    expect(posts.at(-1)?.hotThresholds?.topScoreMin).toBe(220);
+    await pullNow();
+    expect(getStoredAvatarPrefs().source).toBe('none');
+    expect(getStoredHotThresholds().topScoreMin).toBe(220);
+  });
+
   it('a push resolving across stop/start does not touch the new runtime', async () => {
     // Regression: push() used to dereference the module runtime after
     // the await — a sign-out (null) crashed it, and a different user's
@@ -340,7 +400,7 @@ describe('cloudSync lifecycle', () => {
     const fetchMock2 = queuedFetch([{ response: jsonResponse(emptyState()) }]);
     await startCloudSync('bob', { fetchImpl: fetchMock2, debounceMs: 0 });
     await drain();
-    expect(_getCloudSyncRuntimeForTests()!.lastPushed.pinned).toBe(0);
+    expect(getCloudSyncDebug().lastPushed.pinned).toBe(0);
 
     releasePost(
       jsonResponse({
@@ -352,7 +412,7 @@ describe('cloudSync lifecycle', () => {
     );
     await drain();
 
-    expect(_getCloudSyncRuntimeForTests()!.lastPushed.pinned).toBe(0);
+    expect(getCloudSyncDebug().lastPushed.pinned).toBe(0);
   });
 
   it('a pull resolving across stop/start is not applied to the new session', async () => {
@@ -1684,5 +1744,126 @@ describe('visibility-change pull', () => {
     setVisibility('visible');
     await drain();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('sync health and waiting changes', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    stopCloudSync();
+    _resetCloudSyncDebugForTests();
+    _resetCloudSyncPrimeForTests();
+  });
+  afterEach(() => {
+    stopCloudSync();
+    window.localStorage.clear();
+  });
+
+  const echo = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+    jsonResponse(init?.body ? JSON.parse(init.body as string) : emptyState()),
+  ) as FetchMock;
+
+  it('reports a security check on both pull and push, then recovery', async () => {
+    let blocked = true;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      blocked
+        ? new Response('<!doctype html>', {
+            status: 429,
+            headers: { 'x-vercel-mitigated': 'challenge' },
+          })
+        : echo(input, init),
+    ) as FetchMock;
+    expect(getCloudSyncHealth()).toBe('off');
+    addDoneId(1, T.T1);
+    await startCloudSync('alice', { fetchImpl: fetchMock, debounceMs: 0 });
+    expect(getCloudSyncHealth()).toBe('blocked');
+    await drain();
+    expect(getCloudSyncDebug().lastPush?.error).toBe('security-check');
+    expect(getCloudSyncHealth()).toBe('blocked');
+
+    blocked = false;
+    await pullNow();
+    expect(getCloudSyncHealth()).toBe('ok');
+  });
+
+  it("keeps one session's results out of the next one's health", async () => {
+    let answerOldPush!: () => void;
+    const alice = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === 'POST'
+        ? new Promise<Response>((resolve) => {
+            answerOldPush = () => resolve(jsonResponse(emptyState()));
+          })
+        : Promise.resolve(jsonResponse(emptyState())),
+    ) as FetchMock;
+    addDoneId(1, T.T1);
+    await startCloudSync('alice', { fetchImpl: alice, debounceMs: 0 });
+    await vi.waitFor(() => expect(answerOldPush).toBeDefined());
+    expect(getCloudSyncLastOkAt()).toBeGreaterThan(0);
+    stopCloudSync();
+
+    let answerPull!: (res: Response) => void;
+    const bob = vi.fn(
+      () => new Promise<Response>((resolve) => (answerPull = resolve)),
+    ) as FetchMock;
+    const started = startCloudSync('bob', { fetchImpl: bob, debounceMs: 60_000 });
+    expect(getCloudSyncHealth()).toBe('pending');
+    expect(getCloudSyncLastOkAt()).toBe(0);
+    answerPull(
+      new Response('<!doctype html>', {
+        status: 429,
+        headers: { 'x-vercel-mitigated': 'challenge' },
+      }),
+    );
+    await started;
+    expect(getCloudSyncHealth()).toBe('blocked');
+
+    answerOldPush();
+    await vi.waitFor(() => expect(getCloudSyncDebug().lastPush?.ok).toBe(true));
+    expect(getCloudSyncHealth()).toBe('blocked');
+    expect(getCloudSyncLastOkAt()).toBe(0);
+  });
+
+  it('counts a primed boot pull as this session having synced', async () => {
+    window.localStorage.setItem(SYNC_HINT_KEY, '1');
+    const fetchMock = vi.fn(async () => jsonResponse(emptyState())) as FetchMock;
+    await primeCloudSyncPull({ fetchImpl: fetchMock });
+    await startCloudSync('alice', { fetchImpl: fetchMock, debounceMs: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getCloudSyncHealth()).toBe('ok');
+    expect(getCloudSyncLastOkAt()).toBeGreaterThan(0);
+  });
+
+  it('reports other failures as failed, not blocked', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({}, 503)) as FetchMock;
+    await startCloudSync('alice', { fetchImpl: fetchMock, debounceMs: 0 });
+    expect(getCloudSyncHealth()).toBe('failed');
+  });
+
+  it('counts changes made while signed out, and only those', async () => {
+    // Already on the server, from a device whose clock runs ahead.
+    const future = Date.now() + 5 * 60_000;
+    const server = { ...emptyState(), pinned: [{ id: 9, at: future }] };
+    const fetchMock = vi.fn(async (_i: RequestInfo | URL, init?: RequestInit) =>
+      jsonResponse(init?.body ? JSON.parse(init.body as string) : server),
+    ) as FetchMock;
+    addDoneId(1, T.T1);
+    await startCloudSync('alice', { fetchImpl: fetchMock, debounceMs: 0 });
+    await drain();
+    stopCloudSync();
+
+    const none = { pinned: 0, favorite: 0, hidden: 0, done: 0 };
+    expect(getCloudSyncDebug()).toMatchObject({
+      running: false,
+      pendingKnown: true,
+      pendingCount: none,
+    });
+
+    addDoneId(2, Date.now() + 1000);
+    expect(getCloudSyncDebug().pendingCount).toEqual({ ...none, done: 1 });
+  });
+
+  it("doesn't claim to know what's waiting before any sync has completed", () => {
+    addDoneId(1);
+    expect(getCloudSyncDebug().pendingKnown).toBe(false);
   });
 });

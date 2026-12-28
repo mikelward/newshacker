@@ -1,8 +1,23 @@
 // @vitest-environment node
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleTelemetryAction } from './admin-telemetry-action';
+import { signSessionValue } from './login';
 
-const COOKIE = 'hn_session=mikelward%26hash';
+// Session cookies as /api/login issues them: the raw HN value plus its
+// HMAC signature under SESSION_SECRET (stubbed per test below).
+const TEST_SESSION_SECRET = 'test-session-secret';
+function sessionCookie(value: string, secret = TEST_SESSION_SECRET): string {
+  return `hn_session=${encodeURIComponent(value)}; hn_session_sig=${signSessionValue(value, secret)}`;
+}
+
+const COOKIE = sessionCookie('mikelward&hash');
+
+beforeEach(() => {
+  vi.stubEnv('SESSION_SECRET', TEST_SESSION_SECRET);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 interface FakeRedis {
   pushed: { key: string; value: string }[];
@@ -236,6 +251,72 @@ describe('handleTelemetryAction', () => {
       expect(res.status).toBe(503);
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe('handleTelemetryAction session signature', () => {
+  function withRedisEnv() {
+    vi.stubEnv('KV_REST_API_URL', 'https://example.com');
+    vi.stubEnv('KV_REST_API_TOKEN', 'tok');
+  }
+
+  it('writes nothing under a name taken from a hand-made cookie in production', async () => {
+    const redis = fakeRedis();
+    withRedisEnv();
+    const res = await handleTelemetryAction(
+      request('POST', validBody(), 'hn_session=alice%26x'),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      { env: 'production', redis: redis as any },
+    );
+    expect(res.status).toBe(204);
+    expect(redis.pushed).toHaveLength(0);
+  });
+
+  it('files a hand-made cookie in preview as anonymous, not as the named user', async () => {
+    const redis = fakeRedis();
+    withRedisEnv();
+    const res = await handleTelemetryAction(
+      request('POST', validBody(), 'hn_session=alice%26x'),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      { env: 'preview', redis: redis as any },
+    );
+    expect(res.status).toBe(204);
+    expect(redis.pushed.map((p) => p.key)).toEqual(['telemetry:preview:anon']);
+  });
+
+  it('rejects a signature made for a different cookie value', async () => {
+    const redis = fakeRedis();
+    withRedisEnv();
+    const bobSig = signSessionValue('bob&hash', TEST_SESSION_SECRET);
+    const res = await handleTelemetryAction(
+      request('POST', validBody(), `hn_session=alice%26hash; hn_session_sig=${bobSig}`),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      { env: 'production', redis: redis as any },
+    );
+    expect(res.status).toBe(204);
+    expect(redis.pushed).toHaveLength(0);
+  });
+
+  it('fails closed in production when SESSION_SECRET is unset', async () => {
+    const redis = fakeRedis();
+    withRedisEnv();
+    vi.stubEnv('SESSION_SECRET', '');
+    vi.stubEnv('NODE_ENV', 'production');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await handleTelemetryAction(
+        request('POST', validBody(), sessionCookie('alice&hash')),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        { env: 'production', redis: redis as any },
+      );
+      expect(res.status).toBe(204);
+      expect(redis.pushed).toHaveLength(0);
+      expect(errors).toHaveBeenCalledWith(
+        expect.stringContaining('SESSION_SECRET is not set'),
+      );
+    } finally {
+      errors.mockRestore();
     }
   });
 });

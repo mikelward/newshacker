@@ -484,4 +484,39 @@ describe('<UserPage>', () => {
       screen.getByLabelText('Loading user'),
     ).toHaveAttribute('aria-busy', 'true');
   });
+
+  it('surfaces a security-check error and Reload button when recent comments are challenged', async () => {
+    const { SECURITY_CHALLENGE_MESSAGE } = await import(
+      '../lib/securityChallenge'
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/v0/user/bob.json')) {
+          return new Response(
+            JSON.stringify({
+              id: 'bob',
+              karma: 10,
+              created: Math.floor(Date.now() / 1000),
+              submitted: [101],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('<html>Vercel Security Checkpoint</html>', {
+          status: 429,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-vercel-mitigated': 'challenge',
+          },
+        });
+      }),
+    );
+    renderAt('/user/bob');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(SECURITY_CHALLENGE_MESSAGE);
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
+  });
 });

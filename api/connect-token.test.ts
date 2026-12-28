@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { signSessionValue } from './login';
 import {
   handleConnectTokenRequest,
   redact,
@@ -9,8 +10,22 @@ import {
   type TokenStore,
 } from './connect-token';
 
-const COOKIE = 'hn_session=alice%26hash';
-const UNAUTH_COOKIE = 'hn_session=a'; // too short → rejected
+
+// Session cookies as /api/login issues them: the raw HN value plus its
+// HMAC signature under SESSION_SECRET (stubbed per test below).
+const TEST_SESSION_SECRET = 'test-session-secret';
+function sessionCookie(value: string, secret = TEST_SESSION_SECRET): string {
+  return `hn_session=${encodeURIComponent(value)}; hn_session_sig=${signSessionValue(value, secret)}`;
+}
+const COOKIE = sessionCookie('alice&hash');
+const UNAUTH_COOKIE = sessionCookie('a'); // too short → rejected
+
+beforeEach(() => {
+  vi.stubEnv('SESSION_SECRET', TEST_SESSION_SECRET);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function request(
   method: 'GET' | 'POST' | 'DELETE' | 'PUT',
@@ -206,12 +221,59 @@ describe('handleConnectTokenRequest — DELETE (revoke)', () => {
     ).json()) as Record<string, unknown>;
     // bob tries to revoke it by id.
     const res = await handleConnectTokenRequest(
-      request('DELETE', { id: minted.id }, 'hn_session=bob%26hash'),
+      request('DELETE', { id: minted.id }, sessionCookie('bob&hash')),
       { store, now },
     );
     expect(res.status).toBe(404);
     // alice's token is untouched.
     expect(store.byUser.get('alice')).toHaveLength(1);
+  });
+});
+
+describe('handleConnectTokenRequest — forged cookies', () => {
+  it("rejects a hand-made cookie: can't mint, list or revoke the victim's tokens", async () => {
+    const store = createTestStore();
+    const minted = (await (
+      await handleConnectTokenRequest(request('POST'), { store, now })
+    ).json()) as Record<string, unknown>;
+    const forged = 'hn_session=alice%26x';
+    for (const req of [
+      request('POST', undefined, forged),
+      request('GET', undefined, forged),
+      request('DELETE', { id: minted.id }, forged),
+    ]) {
+      const res = await handleConnectTokenRequest(req, { store, now });
+      expect(res.status).toBe(401);
+    }
+    expect(store.byUser.get('alice')).toHaveLength(1);
+  });
+
+  it('rejects a tampered signature', async () => {
+    const store = createTestStore();
+    const sig = signSessionValue('alice&hash', TEST_SESSION_SECRET);
+    const tampered = sig.slice(0, -1) + (sig.endsWith('0') ? '1' : '0');
+    const res = await handleConnectTokenRequest(
+      request('GET', undefined, `hn_session=alice%26hash; hn_session_sig=${tampered}`),
+      { store, now },
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('fails closed in production when SESSION_SECRET is unset', async () => {
+    const store = createTestStore();
+    vi.stubEnv('SESSION_SECRET', '');
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('VERCEL_ENV', 'production');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await handleConnectTokenRequest(request('GET'), { store, now });
+      expect(res.status).toBe(401);
+      expect(errors).toHaveBeenCalledWith(
+        expect.stringContaining('SESSION_SECRET is not set'),
+      );
+    } finally {
+      errors.mockRestore();
+    }
   });
 });
 

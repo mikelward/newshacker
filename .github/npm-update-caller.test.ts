@@ -37,17 +37,17 @@ const dispatchedWorkflows = (): string[] => {
 describe('npm-update caller', () => {
   it('can be run by hand as well as on the schedule', () => {
     // Without workflow_dispatch the only way to run it is to wait for
-    // Saturday, or push a commit editing the cron — which is how a
+    // the next run, or push a commit editing the cron — which is how a
     // scheduled job becomes a job nobody can test.
     expect(workflow).toMatch(/^\s*workflow_dispatch:/m);
   });
 
-  it('runs on a schedule, on Saturdays', () => {
-    // The DAY is the decision and is asserted; the hour and the
+  it('runs on a schedule, on Wednesdays and Saturdays', () => {
+    // Wednesdays and Saturdays is the decision and is asserted; the hour and the
     // deliberately off-the-hour minute are tuning, so they stay free.
     const cron = workflow.match(/^\s*- cron: '(.+)'/m);
     expect(cron).not.toBeNull();
-    expect(cron![1].trim().split(/\s+/)[4]).toBe('6');
+    expect(cron![1].trim().split(/\s+/).slice(2)).toEqual(['*', '*', '3,6']);
   });
 
   it('names zizmor.yml among the workflows the hub must dispatch', () => {
@@ -90,9 +90,9 @@ describe('npm-update caller', () => {
     // this caller's grant is the ceiling every job downscopes from. A
     // grant that's missing one of these silently breaks whichever hub job
     // needs it (the update job needs none of these; the publish job needs
-    // all three); a grant that's wider than this hands the hub job more
-    // than it asks for. The whole block is captured and compared, so a
-    // FOURTH scope appended after `actions: write` fails here too — a plain
+    // the first three, the report job `issues: write`); a grant that's
+    // wider than this hands the hub job more than it asks for. The whole block is captured and compared, so a
+    // FIFTH scope appended after `issues: write` fails here too — a plain
     // "these three lines appear somewhere, consecutively" match would still
     // pass with one added. Captured rather than anchored to end-of-file:
     // the grant is no longer the workflow's last section now that the job
@@ -102,7 +102,7 @@ describe('npm-update caller', () => {
     const grant = jobs.match(/permissions:\n((?: {6}[a-z-]+: \S+\n)+)/);
     expect(grant).not.toBeNull();
     expect(grant![1]).toBe(
-      '      contents: write\n      pull-requests: write\n      actions: write\n',
+      '      contents: write\n      pull-requests: write\n      actions: write\n      issues: write\n',
     );
   });
 

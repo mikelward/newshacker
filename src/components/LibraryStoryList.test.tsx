@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { LibraryStoryList } from './LibraryStoryList';
@@ -60,5 +60,29 @@ describe('<LibraryStoryList>', () => {
     expect(
       document.querySelector('.story-list__footer'),
     ).toHaveClass('story-list__footer--sticky');
+  });
+
+  it('surfaces a security-check error and Reload button when /api/items is challenged', async () => {
+    const { SECURITY_CHALLENGE_MESSAGE } = await import(
+      '../lib/securityChallenge'
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response('<html>Vercel Security Checkpoint</html>', {
+          status: 429,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-vercel-mitigated': 'challenge',
+          },
+        }),
+      ),
+    );
+    renderWithProviders(
+      <LibraryStoryList queryKey="challenged" ids={[1]} emptyMessage="none" />,
+    );
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(SECURITY_CHALLENGE_MESSAGE);
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
   });
 });

@@ -1,4 +1,5 @@
-// POST /api/logout — clear the `hn_session` cookie on our origin.
+// POST /api/logout — clear the `hn_session` cookie and its `hn_session_sig`
+// signature (see api/login.ts) on our origin.
 //
 // We do not hit news.ycombinator.com to invalidate the HN cookie. HN's
 // cookie lives on their domain; we only control our own copy. Logging
@@ -11,9 +12,9 @@ const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME ?? 'hn_session';
 // Same attributes as the cookie we set at login time (minus the value),
 // so the browser actually matches and replaces it. `Max-Age=0` tells the
 // browser to drop it immediately.
-function clearSessionCookieHeader(): string {
+function clearSessionCookieHeader(name: string = SESSION_COOKIE_NAME): string {
   return [
-    `${SESSION_COOKIE_NAME}=`,
+    `${name}=`,
     'Path=/',
     'HttpOnly',
     'Secure',
@@ -37,7 +38,13 @@ export async function handleLogoutRequest(request: Request): Promise<Response> {
   if (request.method !== 'POST') {
     return json({ error: 'Method not allowed' }, 405);
   }
-  return json({ ok: true }, 200, { 'set-cookie': clearSessionCookieHeader() });
+  const headers = new Headers({
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'private, no-store',
+  });
+  headers.append('set-cookie', clearSessionCookieHeader());
+  headers.append('set-cookie', clearSessionCookieHeader(`${SESSION_COOKIE_NAME}_sig`));
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
 }
 
 export async function POST(request: Request): Promise<Response> {

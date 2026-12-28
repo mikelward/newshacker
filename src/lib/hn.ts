@@ -1,5 +1,9 @@
 import { feedEndpoint, type Feed } from './feeds';
 import { trackedFetch, type TrackedFetchOptions } from './networkStatus';
+import {
+  isSecurityChallengeResponse,
+  SecurityChallengeError,
+} from './securityChallenge';
 
 export const HN_API_BASE = 'https://hacker-news.firebaseio.com/v0';
 
@@ -109,6 +113,9 @@ async function fetchItemsBatch(
     // Core data plane, same as getJson: cap + hedge + 5xx→down.
     { coreRead: true },
   );
+  if (isSecurityChallengeResponse(res)) {
+    throw new SecurityChallengeError();
+  }
   if (!res.ok) {
     throw new Error(`items API ${res.status}`);
   }

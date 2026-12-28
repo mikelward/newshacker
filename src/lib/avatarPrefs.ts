@@ -110,7 +110,11 @@ export function setStoredAvatarPrefs(
   // beat an older server record on its next push. Callers that want to
   // preserve an incoming `at` (e.g. the sync layer applying a server
   // pull) use `replaceAvatarPrefs` instead.
-  const clean: AvatarPrefs = { ...sanitize(prefs), at: now };
+  // One tick past the record being replaced, as in entryStore's
+  // `stampPast`: a record synced from a device whose clock runs ahead
+  // would otherwise beat this save and undo it.
+  const at = Math.max(now, (getStoredAvatarPrefs().at ?? 0) + 1);
+  const clean: AvatarPrefs = { ...sanitize(prefs), at };
   try {
     window.localStorage.setItem(
       AVATAR_PREFS_STORAGE_KEY,

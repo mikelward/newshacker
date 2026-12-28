@@ -1,3 +1,4 @@
+import { QueryClient } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { HiddenPage } from './HiddenPage';
@@ -77,6 +78,41 @@ describe('<HiddenPage>', () => {
       ? (JSON.parse(stored) as Array<{ id: number; deleted?: true }>)
       : [];
     expect(parsed.filter((e) => !e.deleted)).toEqual([]);
+  });
+
+  // Unhiding changes the list the page fetches. The rows left must not wait
+  // for that fetch, nor vanish when it fails.
+  it.each([
+    ['is still loading', () => new Promise<Response>(() => {})],
+    ['fails', () => Promise.reject(new TypeError('Failed to fetch'))],
+  ])('keeps the other rows when the refetch after Unhide %s', async (_, answer) => {
+    installHNFetchMock({
+      items: {
+        1: makeStory(1, { title: 'Alpha' }),
+        2: makeStory(2, { title: 'Beta' }),
+      },
+    });
+    addHiddenId(1, Date.now() - 1000);
+    addHiddenId(2);
+    // Keep fetched queries for a while, as the app does.
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, gcTime: 60_000, networkMode: 'offlineFirst' },
+      },
+    });
+    renderWithProviders(<HiddenPage />, { client });
+    await screen.findByText('Alpha');
+    await screen.findByText('Beta');
+
+    const refetch = vi.fn(answer);
+    vi.stubGlobal('fetch', refetch);
+    // Newest first, so this is Beta's.
+    fireEvent.click(screen.getAllByRole('button', { name: /unhide/i })[0]);
+
+    await waitFor(() => expect(refetch).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByText('Beta')).toBeNull());
+    expect(screen.getByText('Alpha')).toBeInTheDocument();
+    expect(screen.queryByText(/could not load/i)).toBeNull();
   });
 
   it('does not show a Forget all button when nothing is hidden', () => {
